@@ -30,6 +30,5 @@ export const REFERENCES: RefGroup[] = [
     { title: 'Argo CD', url: 'https://argo-cd.readthedocs.io/en/stable/', note: 'Application、sync、rollback' },
     { title: 'Prometheus — Histograms and summaries', url: 'https://prometheus.io/docs/practices/histograms/', note: 'histogram_quantile 的正確用法' },
     { title: 'Google SRE Workbook — Implementing SLOs', url: 'https://sre.google/workbook/implementing-slos/', note: 'SLI/SLO 與 error budget' },
-    { title: 'MLflow', url: 'https://mlflow.org/docs/latest/', note: 'P2：registry' },
   ] },
 ];

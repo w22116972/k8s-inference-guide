@@ -111,12 +111,8 @@ export const CHAPTERS: Chapter[] = [
 ];
 
 export const BONUS: Objective[] = [
-  { id: 'x1', p: 'P2', text: 'LoRA / PEFT 基礎與 adapter 生命週期。' },
-  { id: 'x2', p: 'P2', text: 'Multi-LoRA serving 與共用 base model。' },
-  { id: 'x3', p: 'P2', text: 'MLflow tracking、registry 與 adapter 部署。' },
-  { id: 'x4', p: 'P2', text: 'Adapter CI/CD：training → registry → serving。' },
-  { id: 'x5', p: 'P2', text: 'SGLang 與 NVIDIA NIM 等替代方案。' },
-  { id: 'x6', p: 'P2', text: 'Speculative decoding：draft model、verification、acceptance rate。' },
+  { id: 'x5', p: 'P2', text: 'SGLang 與 vLLM 對照：RadixAttention prefix cache、適用的工作負載。' },
+  { id: 'x6', p: 'P2', text: 'Speculative decoding：EAGLE-3、MTP、acceptance rate，以及在高併發時效益下降。' },
 ];
 
 export const ALL_OBJECTIVES: Objective[] = [...CHAPTERS.flatMap((c) => c.objectives), ...BONUS];
