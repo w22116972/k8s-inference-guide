@@ -1,0 +1,14 @@
+---
+import Base from '../layouts/Base.astro';
+import { REFERENCES } from '../data/references';
+---
+<Base title="References" navKey="references" crumbs={[{ label: 'References' }]}>
+  <h1>References</h1>
+  <p class="lead">只列一手資料：官方文件、原始論文與專案 repo。連結整理於 2026-12；版本相依的指令與相容性請在實作時重新確認。</p>
+  {REFERENCES.map((g) => (
+    <>
+      <h2>{g.label}</h2>
+      <ul>{g.items.map((r) => <li><a href={r.url} rel="noopener">{r.title}</a>{r.note && <span class="muted"> — {r.note}</span>}</li>)}</ul>
+    </>
+  ))}
+</Base>

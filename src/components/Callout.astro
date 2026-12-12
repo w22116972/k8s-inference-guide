@@ -1,0 +1,12 @@
+---
+// DESIGN.md callouts: info (note), ok (tip), warn (caution), bad (danger), sim (simulated data), simple (simplified model).
+interface Props { kind?: 'info' | 'warn' | 'ok' | 'bad' | 'sim' | 'simple'; label?: string }
+const { kind = 'info', label } = Astro.props;
+const cls = kind === 'info' ? '' : kind;
+const fallback = { sim: '模擬資料', simple: '簡化模型' } as Record<string, string>;
+const text = label ?? fallback[kind];
+---
+<div class={`callout ${cls}`} role="note">
+  {text && <strong class="label">{text}</strong>}
+  <slot />
+</div>

@@ -1,0 +1,209 @@
+---
+title: Kubernetes GPU 基礎設施
+description: 從一個 request 了 nvidia.com/gpu 的 Pod 出發，看 Karpenter、GPU Operator、device plugin 與 container runtime 各自負責哪一段，以及節點怎麼被建立、隔離、回收。
+---
+import Callout from '../../components/Callout.astro';
+import Mermaid from '../../components/Mermaid.astro';
+import QA from '../../components/QA.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## 全貌：GPU Pod 怎麼跑起來
+
+<Mermaid id="B1" title="從 Pending 到容器看見 GPU" takeaway="Karpenter 只負責把節點變出來；GPU 能不能被排程取決於 device plugin，能不能在容器內使用取決於 toolkit/CDI。"
+summary="Pod request nvidia.com/gpu 後因為沒有節點而 Pending；Karpenter watch 到 Pending Pod，依 NodePool 呼叫 EC2 建立 GPU instance；節點加入叢集後，GPU Operator 的 device plugin 向 kubelet 註冊 nvidia.com/gpu；scheduler 把 Pod 綁到節點；kubelet 呼叫 device plugin 的 Allocate，再由 container runtime 透過 toolkit 或 CDI 把 GPU 注入容器。"
+code={`flowchart LR
+  P[Pending Pod<br/>nvidia.com/gpu: 1]:::node
+  K[Karpenter]:::control
+  EC2[EC2 GPU instance]:::external
+  DP[Device plugin]:::control
+  KL[kubelet]:::node
+  RT[containerd +<br/>toolkit / CDI]:::node
+  P -.watch.-> K
+  K -->|CreateFleet| EC2
+  EC2 -->|join| KL
+  DP -->|Register gRPC| KL
+  KL -->|Allocate| DP
+  KL --> RT`} />
+
+排查時把它切成四段：**節點有沒有被建立**（Karpenter、EC2 容量與 quota）→ **節點有沒有回報 GPU**（driver、device plugin）→ **Pod 能不能排上去**（toleration、affinity、quota）→ **容器能不能用**（toolkit、CDI、CUDA 版本）。
+
+## 用 Karpenter 佈建 GPU 節點
+
+Karpenter 用兩個資源描述節點：**EC2NodeClass** 說「怎麼開機」（AMI、子網路、安全群組、IAM role、磁碟），**NodePool** 說「開哪些機器、給誰用」（instance 條件、taint、上限、回收策略）。
+
+```yaml
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: gpu
+spec:
+  role: KarpenterNode-ai-infra-dev            # Terraform 模組輸出 karpenter_node_role_name
+  amiSelectorTerms:
+    - alias: al2023@v20261201                 # 鎖定版本；GPU instance 會自動用 NVIDIA 版 AMI
+  subnetSelectorTerms:
+    - tags: { karpenter.sh/discovery: ai-infra-dev }
+  securityGroupSelectorTerms:
+    - tags: { karpenter.sh/discovery: ai-infra-dev }
+  blockDeviceMappings:
+    - deviceName: /dev/xvda
+      ebs: { volumeSize: 200Gi, volumeType: gp3 }   # vLLM image 與模型快取很大
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: gpu-l4
+spec:
+  template:
+    spec:
+      nodeClassRef: { group: karpenter.k8s.aws, kind: EC2NodeClass, name: gpu }
+      requirements:
+        - { key: karpenter.k8s.aws/instance-family, operator: In, values: [g6] }
+        - { key: karpenter.k8s.aws/instance-gpu-count, operator: In, values: ["1"] }
+        - { key: karpenter.sh/capacity-type, operator: In, values: [spot, on-demand] }
+      taints:
+        - { key: nvidia.com/gpu, value: "true", effect: NoSchedule }
+      expireAfter: 168h
+  limits:
+    nvidia.com/gpu: 4          # 預算護欄：整個 NodePool 最多 4 張 GPU
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 10m
+```
+
+<Callout kind="warn" label="上線前要確認">
+- **Quota**：EC2 的 G/VT 系列 quota 以 vCPU 計算，On-demand 和 Spot 分開。新帳號常常是 0。
+- **區域供應**：先確認 region 與 AZ 有你要的 instance type（`aws ec2 describe-instance-type-offerings`）。
+- **AMI 版本**：範例中的 alias 版本號只是格式示意；實際要從 AWS 文件或 SSM 參數查最新版本並鎖定，升級時改這一行，Karpenter 會依 drift 逐步換掉舊節點。
+</Callout>
+
+`WhenEmpty` 搭配 `consolidateAfter`：GPU 節點空了 10 分鐘才回收，避免短暫空檔造成重複冷啟動。若用 `WhenEmptyOrUnderutilized`，Karpenter 可能為了省錢把正在服務的推論 Pod 搬走，GPU 服務冷啟動很久，通常不划算。
+
+## GPU Operator 元件
+
+GPU Operator 用一個 `ClusterPolicy` 管理所有 GPU 相關的 DaemonSet：
+
+| 元件 | 做什麼 | 在 EKS GPU AMI 上 |
+|---|---|---|
+| NFD（Node Feature Discovery） | 偵測 PCI 裝置並打 label，讓其他元件知道哪些是 GPU 節點 | 啟用 |
+| driver | 以容器安裝 NVIDIA kernel driver | **關閉**（AMI 已內建） |
+| container toolkit | 設定 containerd 使用 NVIDIA runtime / CDI | **關閉**（AMI 已內建） |
+| device plugin | 向 kubelet 回報 `nvidia.com/gpu` 並分配裝置 | 啟用 |
+| GFD（GPU Feature Discovery） | 打 `nvidia.com/gpu.product`、`gpu.memory` 等 label | 啟用 |
+| DCGM exporter | 輸出 GPU 指標給 Prometheus | 啟用 |
+| validator | 依序驗證 driver、toolkit、CUDA、device plugin 是否可用 | 啟用 |
+| MIG manager | 設定 MIG 切割 | 不需要（L4 不支援 MIG） |
+
+```yaml
+# GPU Operator values（節錄，完整版在 ai-infra-lab/platform/gpu-operator/values.yaml）
+driver:
+  enabled: false        # AMI 已有 driver
+toolkit:
+  enabled: false        # AMI 已有 container toolkit
+dcgmExporter:
+  serviceMonitor:
+    enabled: true
+```
+
+<Callout kind="bad" label="常見錯誤">
+在已有 driver 的 AMI 上又啟用 Operator 的 driver：driver 容器會嘗試載入另一份 kernel module，validator 卡住，device plugin 不啟動，節點 Ready 但沒有 `nvidia.com/gpu`（[排查情境 01](../../troubleshooting/no-allocatable-gpu/)）。
+</Callout>
+
+## Extended resource、device plugin 與 CDI
+
+`nvidia.com/gpu` 是 **extended resource**，有三條規則：只能是整數、不能超賣、requests 必須等於 limits（只寫 limits 時 requests 會自動等於 limits）。
+
+Device plugin 透過 gRPC 和 kubelet 互動：
+
+1. **Register**：在 `/var/lib/kubelet/device-plugins/` 下建立 socket，向 kubelet 註冊資源名稱。
+2. **ListAndWatch**：回報有哪些裝置、是否健康。kubelet 據此更新 Node 的 `capacity` 與 `allocatable`。
+3. **Allocate**：Pod 被排到節點時，kubelet 問 device plugin「這個容器要用哪些裝置」，device plugin 回傳要設定的環境變數、裝置節點或 CDI 裝置名稱。
+
+**CDI（Container Device Interface）** 是描述「如何把裝置注入容器」的標準 spec 檔。Device plugin 回傳 CDI 名稱（例如 `nvidia.com/gpu=0`），containerd 依 spec 掛載裝置與函式庫，不再依賴 NVIDIA 專屬的 runtime hook。
+
+<Callout kind="simple">
+GPU 健康狀態變化（例如 XID 錯誤）時，device plugin 可以把該裝置回報為 unhealthy，allocatable 會減少，但已經在用它的 Pod 不會被自動移走，需要告警與人工處理。
+</Callout>
+
+## 排程與隔離
+
+| 需求 | 做法 |
+|---|---|
+| 一般 Pod 不要佔用 GPU 節點 | NodePool 上的 `nvidia.com/gpu:NoSchedule` taint；只有 GPU workload 帶 toleration |
+| 指定 GPU 型號 | `nodeAffinity` 用 GFD 的 `nvidia.com/gpu.product`，或 Karpenter 的 `karpenter.k8s.aws/instance-gpu-name`（例如 `l4`） |
+| 限制每個團隊的 GPU 數 | Namespace `ResourceQuota` 的 `requests.nvidia.com/gpu` |
+| 重要模型優先 | `PriorityClass`，容量不夠時低優先的 Pod 先被搶佔 |
+| 不讓 Karpenter 在服務中搬走 Pod | Pod annotation `karpenter.sh/do-not-disrupt: "true"`（會阻擋回收，需搭配 expireAfter 策略） |
+
+```yaml
+# vLLM Pod spec 節錄（ai-infra-lab/charts/vllm-model）
+tolerations:
+  - { key: nvidia.com/gpu, operator: Exists, effect: NoSchedule }
+affinity:
+  nodeAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - { key: karpenter.k8s.aws/instance-gpu-name, operator: In, values: [l4] }
+resources:
+  limits:
+    nvidia.com/gpu: 1
+```
+
+## 節點生命週期：佈建、drain、回收與 Spot
+
+<Mermaid id="B2" title="GPU 節點的生命週期" takeaway="GPU 節點要到 device plugin 註冊完成才真正可用；回收前要先 drain，讓進行中的請求完成。"
+summary="Pending Pod 觸發 Karpenter 建立 NodeClaim；EC2 instance 啟動並加入叢集成為 Ready；device plugin 註冊後 allocatable 出現 GPU，Pod 開始執行；節點空了超過 consolidateAfter、到了 expireAfter，或收到 Spot 中斷通知時，Karpenter 先 cordon 與 drain，Pod 依 terminationGracePeriodSeconds 結束，最後終止 instance。"
+code={`stateDiagram-v2
+  [*] --> Launched: Pending Pod → NodeClaim
+  Launched --> Ready: kubelet 註冊
+  Ready --> GPUReady: device plugin 註冊<br/>allocatable 有 GPU
+  GPUReady --> Draining: 空閒 / expireAfter / Spot 中斷
+  Draining --> Terminated: Pod 結束後
+  Terminated --> [*]`} />
+
+- **佈建驗證**：記錄 NodeClaim 建立 → 節點 Ready → GPU allocatable → Pod Running 每一段的時間（Lab 01、Lab 09）。
+- **Drain**：Karpenter 回收節點前會 cordon 並依 PodDisruptionBudget 驅逐 Pod。推論 Pod 要設定足夠的 `terminationGracePeriodSeconds`，讓 streaming 中的請求結束。
+- **Spot 中斷**：AWS 只給約 2 分鐘通知，但 GPU 推論冷啟動常常超過這個時間。Karpenter 要設定 interruption queue（SQS + EventBridge）才能提早反應；延遲敏感的服務應保留 On-demand 的基本容量（[排查情境 12](../../troubleshooting/spot-interruption/)）。
+
+## GPU 共用：time-slicing、MIG、DRA
+
+這節是 P1。單一小模型用不滿一張 GPU 時，有三種共用方式：
+
+| 方式 | 隔離 | 硬體需求 | 注意 |
+|---|---|---|---|
+| Time-slicing | **沒有記憶體與錯誤隔離**，輪流使用 | 任何 GPU | 一個 Pod 用光 VRAM，其他 Pod 會 CUDA OOM；allocatable 變成「份數」 |
+| MIG | 硬體切割，記憶體與運算都隔離 | A100、H100 等；**L4、T4、A10G 不支援** | 切割方式固定，改變要重設 |
+| DRA | 依 ResourceClaim 描述需求，彈性更高 | 需要 DRA driver | Kubernetes 新 API，生態還在成熟中 |
+
+**資源碎片化**：GPU 是整數資源，4 張 GPU 的節點上跑了 3 個 1-GPU Pod，剩下 1 張就無法給 TP=2 的 Pod 用。NodePool 依 GPU 數量分開（1-GPU 與多 GPU 各一個）可以減少這個問題。
+
+## Driver 升級與機群維護
+
+這節是 P1。在 EKS 上建議把節點當成不可變的：
+
+1. **Driver 跟著 AMI 走**：新 driver 等於新 AMI 版本。在 EC2NodeClass 改 AMI alias 版本，Karpenter 偵測到 drift，依 disruption budget 逐台替換。
+2. **Canary**：先建立一個只接收測試 workload 的 NodePool 用新 AMI，跑 validator 與 benchmark，確認 CUDA 相容與效能沒有退步。
+3. **Rollback**：把 alias 改回舊版本，同樣由 drift 換回。
+4. **相容性矩陣**：記錄 AMI 版本 → driver 版本 → 支援的 CUDA 版本 → vLLM image 的 CUDA 版本，升級前對照。
+
+## 面試問答
+
+<QA q="A GPU node is Ready but pods requesting nvidia.com/gpu stay Pending. Walk me through it." weak="重開節點。">
+Node Ready only means the kubelet is healthy. I check whether the node's allocatable includes nvidia.com/gpu. If not, the device plugin has not registered, so I look at the GPU Operator pods on that node: the validator, the device plugin and their logs. On EKS GPU AMIs, a common cause is the Operator trying to install a second driver. If allocatable is fine, I read the scheduler events for taints, affinity or quota, and the Karpenter logs if no new node was launched.
+</QA>
+
+<QA q="When would you use time-slicing versus MIG?" weak="Time-slicing 比較好，因為比較有彈性。">
+Time-slicing just lets several pods take turns on one GPU: no memory or fault isolation, so one pod can OOM the others. It is fine for dev or bursty small jobs. MIG partitions supported GPUs like A100 or H100 into isolated instances with dedicated memory, which is what you want for multi-tenant production. L4, T4 and A10G do not support MIG, so on those I would rather run separate GPUs or small models with careful memory limits.
+</QA>
+
+<QA q="How do you upgrade NVIDIA drivers across a GPU fleet?" weak="用 GPU Operator 直接升級所有節點。">
+On EKS I treat nodes as immutable: the driver comes with the AMI, so an upgrade is an AMI version bump in the EC2NodeClass. I first roll it to a canary NodePool, run the validator and a benchmark, check the CUDA version of our serving images against the new driver, and then let Karpenter drift replace nodes gradually within a disruption budget. Rollback is reverting the AMI version.
+</QA>
+
+## 小測驗
+
+<Quiz id="ch-b" items={[
+  { q: '在 EKS AL2023 NVIDIA AMI 上安裝 GPU Operator，下列哪個設定最合理？', options: ['driver 與 toolkit 都啟用', 'driver 與 toolkit 都關閉，保留 device plugin 與 DCGM exporter', '只裝 driver', '不需要任何元件'], answer: 1, explain: 'AMI 已內建 driver 與 toolkit，重複安裝會衝突；device plugin 仍然需要。' },
+  { q: '一個 Pod 只寫了 requests: nvidia.com/gpu: 1、沒寫 limits，會怎樣？', options: ['正常運作', '被 API server 拒絕', '可以超賣 GPU', '自動變成 0.5 張'], answer: 1, explain: 'Extended resource 必須在 limits 指定；只寫 limits 時 requests 會自動等於 limits。' },
+  { q: '想讓多個小模型共用 L4 並有記憶體隔離，可行嗎？', options: ['用 MIG', '用 time-slicing', 'L4 不支援 MIG，time-slicing 沒有記憶體隔離，需要其他做法', '用 DRA 就自動有隔離'], answer: 2, explain: 'L4 沒有 MIG；time-slicing 不隔離記憶體。可以改用多張 GPU，或在單一 vLLM 中限制記憶體。' },
+]} />

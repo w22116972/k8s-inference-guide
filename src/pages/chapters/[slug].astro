@@ -1,0 +1,41 @@
+---
+import { getCollection, render } from 'astro:content';
+import Base from '../../layouts/Base.astro';
+import Objectives from '../../components/Objectives.astro';
+import LabCard from '../../components/LabCard.astro';
+import { CHAPTERS, chapterBySlug } from '../../data/chapters';
+import { LABS } from '../../data/labs';
+import { SCENARIOS } from '../../data/scenarios';
+import { u } from '../../lib/url';
+
+export async function getStaticPaths() {
+  const entries = await getCollection('chapters');
+  return entries.map((entry) => ({ params: { slug: entry.id }, props: { entry } }));
+}
+const { entry } = Astro.props;
+const ch = chapterBySlug(entry.id);
+if (!ch) throw new Error(`chapter ${entry.id} missing from src/data/chapters.ts`);
+const { Content, headings } = await render(entry);
+const toc = [{ id: 'objectives', label: '學習目標' }, ...headings.filter((h) => h.depth === 2).map((h) => ({ id: h.slug, label: h.text })), { id: 'practice', label: 'Lab 與排查' }];
+const labs = LABS.filter((l) => ch.labs.includes(l.id));
+const scenarios = SCENARIOS.filter((s) => s.chapter === ch.slug);
+---
+<Base title={`${ch.letter}. ${ch.titleZh}`} description={entry.data.description} navKey={`ch-${ch.letter.toLowerCase()}`} crumbs={[{ label: '章節' }, { label: `${ch.letter}. ${ch.titleZh}` }]} toc={toc}>
+  <p class="small muted" style="margin:0">Chapter {ch.letter} / {CHAPTERS.length} · {ch.title}</p>
+  <h1>{entry.data.title}</h1>
+  <p class="lead">{entry.data.description}</p>
+  <h2 id="objectives">學習目標</h2>
+  <p class="small muted">勾選後存在這個瀏覽器（localStorage），首頁會顯示整體進度。P0 是面試前的最低要求，P1 要能說明取捨，P2 可以延後。</p>
+  <Objectives items={ch.objectives} />
+  <div class="prose">
+    <Content />
+  </div>
+  <h2 id="practice">Lab 與排查</h2>
+  {labs.length > 0 && (<div class="grid">{labs.map((l) => <LabCard lab={l} />)}</div>)}
+  {scenarios.length > 0 && (
+    <>
+      <h3>相關排查情境</h3>
+      <ul>{scenarios.map((s) => <li><a href={u(`troubleshooting/${s.slug}/`)}>{String(s.n).padStart(2, '0')} {s.title}</a></li>)}</ul>
+    </>
+  )}
+</Base>

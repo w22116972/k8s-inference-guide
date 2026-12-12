@@ -1,0 +1,120 @@
+---
+title: 推論效能工程
+description: 先把延遲指標定義清楚，再理解 continuous batching 與 KV cache 怎麼決定延遲和吞吐量的取捨，最後用可重現的 benchmark 比較調校前後。
+---
+import Callout from '../../components/Callout.astro';
+import QA from '../../components/QA.astro';
+import Quiz from '../../components/Quiz.astro';
+import BatchingSteps from '../../components/BatchingSteps.astro';
+
+## 先定義指標
+
+| 指標 | 定義 | 使用者感受 | 主要受什麼影響 |
+|---|---|---|---|
+| TTFT | 送出請求到收到第一個 token | 「開始回應」要等多久 | 排隊、prompt 長度（prefill）、tokenization |
+| ITL | 相鄰兩個輸出 token 的間隔 | 文字出現的流暢度 | batch 大小、decode 頻寬、長 prompt 的 prefill 插隊 |
+| TPOT | 單一請求的平均每個輸出 token 時間 | 同上，單一數字 | 同上 |
+| E2E latency | 送出到最後一個 token | 整個回答要多久 | ≈ TTFT + ITL × (輸出 token 數 − 1) |
+| Throughput | 每秒產生的 output tokens（整台或整個叢集） | 成本 | batch 大小、並發 |
+| Goodput | 只計算符合延遲 SLO 的請求的吞吐量 | 真正有用的容量 | 同時看延遲與吞吐量 |
+
+<Callout kind="warn" label="不要只看平均">
+延遲要看分布：p50 描述一般情況，p95/p99 描述最差的使用者。報告時固定寫「在哪個 workload、哪個並發下的 p95 TTFT」，脫離 workload 的延遲數字沒有意義。
+</Callout>
+
+## Static batching vs continuous batching
+
+<BatchingSteps />
+
+**Static batching** 要等一批裡最長的請求結束，短請求結束後的 slot 只能空著，新請求也只能排隊。**Continuous batching**（也叫 iteration-level batching，Orca 論文提出）每個 decode step 都重新組 batch：完成的序列離開、等待的序列加入。
+
+取捨在於 batch 大小：
+
+- **Batch 越大**：一次讀取 weights 服務越多序列，吞吐量上升；但每一步要算的東西變多，ITL 變長，KV cache 也更快用完。
+- **Batch 越小**：ITL 短、延遲穩定，但 GPU 頻寬沒被充分利用，每個 token 的成本變高。
+
+vLLM 用 `max_num_seqs`（同時跑的序列上限）和 `max_num_batched_tokens`（每一步處理的 token 上限）控制這個取捨。
+
+## KV cache：容量、佔用、preemption
+
+KV cache 的 block 數在啟動時就決定了（[Chapter A](../a-gpu-fundamentals/) 的估算）。執行時要觀察的是：
+
+- **佔用率**（`vllm:kv_cache_usage_perc`，舊版是 `vllm:gpu_cache_usage_perc`）：接近 100% 時，新請求只能排隊。
+- **Preemption**（`vllm:num_preemptions_total`）：block 不夠時，scheduler 暫停部分序列、釋放它們的 block，之後重新計算（recompute）。Preemption 會讓這些請求的延遲大增，也浪費運算。
+- **Prefix caching**：共用的前綴（system prompt、few-shot 範例、多輪對話的歷史）可以重用已算好的 block，降低 TTFT 和 KV cache 用量。新版 vLLM 預設啟用；命中率要看指標，不要假設。
+- **長 context**：一條 32K 的序列佔用的 KV cache 等於 32 條 1K 的序列，長 context 流量會擠掉短請求的空間。混合流量時考慮分成不同的 replica 或限制 `max_model_len`。
+
+## Prefill 與 decode 的瓶頸
+
+| 階段 | 瓶頸 | 判斷依據 | 改善方向 |
+|---|---|---|---|
+| Prefill | 運算（Tensor Core） | prompt 越長 TTFT 線性增加；GPU SM 很忙 | prefix caching、chunked prefill、更強的 GPU |
+| Decode | 記憶體頻寬 | 加大 batch 時吞吐量上升但 ITL 變化不大，直到接近運算上限 | 加大 batch、量化（減少讀取 bytes） |
+| 排隊 | Scheduler 限制或 KV cache 滿 | `num_requests_waiting` 持續 > 0 | 調整 `max_num_seqs`、加 replica |
+| CPU | Tokenization、API server | CPU 被 throttle、GPU 使用率低但 TTFT 高 | 移除 CPU limit、給更多 CPU |
+
+**Chunked prefill**（P1）：一段很長的 prompt 一次 prefill 會讓同一批中其他序列的 decode 等很久，ITL 突然飆高。Chunked prefill 把長 prompt 切成多段，每一步只處理一段，和 decode 混在一起，讓 ITL 更穩定。`max_num_batched_tokens` 決定每一步的 token 預算，也就是每段的大小。
+
+## 用 vllm bench serve 做 benchmark
+
+```bash
+# 在叢集內的 benchmark Pod 執行（ai-infra-lab/benchmarks/run-bench.sh 會包裝這段）
+vllm bench serve \
+  --backend openai-chat --endpoint /v1/chat/completions \
+  --base-url http://qwen2-5-1-5b:8000 --model qwen2-5-1-5b \
+  --tokenizer Qwen/Qwen2.5-1.5B-Instruct \
+  --dataset-name random --random-input-len 2048 --random-output-len 256 \
+  --num-prompts 400 --max-concurrency 16 \
+  --percentile-metrics ttft,tpot,itl,e2el --metric-percentiles 50,95,99 \
+  --save-result --result-dir /results
+```
+
+<Callout kind="warn" label="版本相依">
+`vllm bench serve` 的參數名稱在不同 vLLM 版本間有改過（舊版是 `benchmarks/benchmark_serving.py`）。執行前用 `vllm bench serve --help` 對照安裝的版本，並把版本記在結果檔中。
+</Callout>
+
+- **並發控制**：`--max-concurrency` 固定同時進行的請求數，適合畫 throughput–latency 曲線；`--request-rate` 固定每秒送出的請求數（Poisson 分布），比較接近真實流量。兩種模式的結果不能直接比較。
+- **Random dataset**：輸入輸出長度固定，結果可重現；但沒有共用前綴，測不到 prefix caching 的效果。
+- **Warm-up**：正式量測前先跑一小段，讓 CUDA graph、prefix cache 等進入穩定狀態。
+
+## 要調的參數
+
+| 參數 | 調大 | 調小 | 典型用途 |
+|---|---|---|---|
+| `--max-num-seqs` | 吞吐量↑、ITL↑、preemption 風險↑ | 延遲穩定、吞吐量↓ | 延遲 SLO 嚴格時調小 |
+| `--max-num-batched-tokens` | prefill 更快、ITL 波動↑ | ITL 穩定、TTFT↑ | 搭配 chunked prefill 平衡 TTFT 與 ITL |
+| `--max-model-len` | 支援更長 context、能並發的序列↓ | 並發↑ | 依實際需求設定，不要用模型上限 |
+| `--gpu-memory-utilization` | KV cache↑ | 餘裕↑ | 0.85–0.92 之間；同卡有其他 process 時調低 |
+| `--enable-prefix-caching` | — | — | 有共用前綴的流量 |
+| 量化模型 | — | — | 記憶體或頻寬不夠時；要另外驗證準確度 |
+
+## 比較 baseline 與調校結果
+
+可信的比較只有一個變數不同：
+
+1. **固定**：模型與 revision、vLLM 版本、GPU 型號、workload（輸入輸出長度分布、並發或 request rate）、warm-up 與量測時間。
+2. **一次只改一個參數**，不要跑全部組合（[Benchmark 方法](../../benchmark/)）。
+3. **重複**：每個設定至少跑 3 次，報告中位數與範圍；差異小於重複間的波動時，結論是「沒有顯著差異」。
+4. **一起報告**：p50/p95 TTFT、ITL、throughput、錯誤數、KV cache 佔用與 GPU 指標。只報吞吐量變好、不報延遲變差，是常見的誤導。
+
+## 面試問答
+
+<QA q="Explain continuous batching and its trade-off." weak="把很多請求放在一起處理，所以比較快。">
+Instead of waiting for the longest request in a batch to finish, the scheduler rebuilds the batch every decode step: finished sequences leave and waiting ones join. That keeps the GPU busy and raises throughput a lot. The trade-off is batch size: a bigger batch reuses each weight read for more sequences, but each step does more work, so inter-token latency rises and the KV cache fills faster. In vLLM I control that with max_num_seqs and max_num_batched_tokens and pick the point that still meets the latency SLO.
+</QA>
+
+<QA q="How would you show that a tuning change actually helped?" weak="跑一次 benchmark，數字變好就是有效。">
+I fix the model revision, the vLLM version, the GPU type and the workload — input and output length distribution and concurrency — then change exactly one parameter. Each configuration runs at least three times after a warm-up, and I report p50 and p95 TTFT, ITL, throughput and errors together, plus KV cache usage. If the difference is within run-to-run noise, I say so. I also check that the throughput gain did not come from breaking the latency SLO.
+</QA>
+
+<QA q="Your p95 TTFT doubled after raising max_num_seqs. Why?" weak="GPU 不夠快。">
+With more sequences in flight, each decode step carries more work and long prompts compete with ongoing decodes for each step's token budget, so new requests wait longer for their prefill. The KV cache also fills sooner, so requests queue or get preempted. I would confirm with num_requests_waiting, KV cache usage and preemption counters, then either lower max_num_seqs, enable or tune chunked prefill, or add replicas.
+</QA>
+
+## 小測驗
+
+<Quiz id="ch-d" items={[
+  { q: '在 vllm bench serve 中，想畫出不同並發下的 throughput–latency 曲線，應該固定哪個參數？', options: ['--request-rate', '--max-concurrency', '--num-prompts', '--seed'], answer: 1, explain: '--max-concurrency 固定同時進行的請求數；--request-rate 是另一種負載模型。' },
+  { q: 'Preemption 次數增加、KV cache 使用率接近 100%，最直接的緩解是？', options: ['調高 max_num_seqs', '降低 max_num_seqs 或限制並發', '換成 FP32', '關掉 streaming'], answer: 1, explain: 'Preemption 代表同時存在的 token 超過 KV cache 容量。' },
+  { q: 'E2E latency 約等於？', options: ['TTFT + ITL × (輸出 token 數 − 1)', 'TTFT × 輸出 token 數', 'ITL × 輸入 token 數', 'TTFT − ITL'], answer: 0, explain: '第一個 token 之後，每個 token 再花一個 ITL。' },
+]} />

@@ -1,0 +1,95 @@
+---
+import Base from '../layouts/Base.astro';
+import Callout from '../components/Callout.astro';
+import Mermaid from '../components/Mermaid.astro';
+import { CHAPTERS, ALL_OBJECTIVES } from '../data/chapters';
+import { SCENARIOS } from '../data/scenarios';
+import { LABS, LAB_REPO } from '../data/labs';
+import { u } from '../lib/url';
+const p0 = ALL_OBJECTIVES.filter((o) => o.p === 'P0').length;
+---
+<Base title="Home" navKey="home">
+  <h1>AI Infrastructure Guide</h1>
+  <p class="lead">給已經熟悉 AWS、EKS、Terraform 與 Prometheus 的工程師：補上 GPU 節點、LLM serving、推論效能、擴縮與成本這幾塊，準備 ML Infrastructure / Platform Engineer 面試。</p>
+
+  <div class="cols-2">
+    <div class="card">
+      <h2 style="margin-top:0;font-size:1.1rem">學習進度</h2>
+      <p class="stat"><span id="obj-done">0</span><span class="muted" style="font-size:1rem"> / {ALL_OBJECTIVES.length} 個目標</span></p>
+      <div class="progress" aria-hidden="true"><span id="obj-bar"></span></div>
+      <p class="small muted" style="margin:.6em 0 0">其中 P0 有 {p0} 個，已完成 <span id="obj-p0">0</span> 個。在各章勾選，進度只存在這個瀏覽器。</p>
+      <p id="resume" class="small" hidden>上次讀到：<a id="resume-link" href="#"></a></p>
+      <button class="btn small" id="reset-all" type="button">清除所有進度</button>
+    </div>
+    <div class="card">
+      <h2 style="margin-top:0;font-size:1.1rem">怎麼用這個網站</h2>
+      <ol class="small" style="padding-left:1.2em;margin:0">
+        <li>依 <a href={u('roadmap/')}>4 週衝刺計畫</a> 讀章節，先完成每章的 P0 目標。</li>
+        <li>每章最後有面試問答（英文回答）與小測驗。</li>
+        <li>動手做 <a href={u('labs/')}>12 個 Lab</a>，程式碼在 <a href={LAB_REPO} rel="noopener">ai-infra-lab</a>。</li>
+        <li>用 <a href={u('troubleshooting/')}>12 個排查情境</a> 練習「症狀 → 證據 → 原因」。</li>
+      </ol>
+    </div>
+  </div>
+
+  <Callout kind="warn" label="範圍與誠實原則">
+    Lab 不等於正式環境經驗。履歷與面試中如實描述做了什麼、在什麼規模、結果是什麼；沒有實測的項目（例如沒有預算跑 TP=2）標記為「待實測」，不要寫推測的數字。本站的終端輸出與數字除非註明來源，都是示意資料。
+  </Callout>
+
+  <h2>整體架構</h2>
+  <Mermaid id="H1" title="Lab 要建立的推論平台" takeaway="請求經 gateway 送到各自的 vLLM 模型；指標驅動 KEDA 擴 Pod，Pending 的 GPU Pod 再驅動 Karpenter 擴節點；所有設定都由 IaC 與 GitOps 管理。"
+  summary="Load generator 送請求到 gateway，gateway 依模型分流到 vLLM 模型 A 與模型 B，兩者跑在 GPU 節點上；GPU Operator 的 device plugin 讓節點回報 GPU；DCGM exporter 與 vLLM 的指標進到 Prometheus，Grafana 顯示並告警；KEDA 依 Prometheus 查詢擴縮模型 Pod，Pending 的 GPU Pod 觸發 Karpenter 建立 GPU 節點；Terraform、Terragrunt、Helm 與 Argo CD 管理全部設定。"
+  code={`flowchart LR
+  LG[Load generator]:::external --> GW[Gateway]:::network
+  GW --> MA[vLLM model A]:::node
+  GW --> MB[vLLM model B]:::node
+  MA --> PR[(Prometheus)]:::state
+  MB --> PR
+  PR --> KD[KEDA]:::control
+  KD -.Pending GPU Pod.-> KP[Karpenter]:::control
+  KP --> GN[GPU nodes]:::node
+  PR --> GF[Grafana / alerts]:::external`} />
+
+  <h2>七個章節</h2>
+  <div class="grid">
+    {CHAPTERS.map((c) => (
+      <a class="card" href={u(`chapters/${c.slug}/`)}>
+        <span class="small muted">Chapter {c.letter} · {c.objectives.filter((o) => o.p === 'P0').length} 個 P0</span>
+        <h3 style="margin:.2em 0 .3em">{c.titleZh}</h3>
+        <p class="small" style="margin:0">{c.summary}</p>
+      </a>
+    ))}
+  </div>
+
+  <h2>實作與練習</h2>
+  <div class="grid">
+    <a class="card" href={u('labs/')}><h3 style="margin-top:0">{LABS.length} 個 Lab</h3><p class="small" style="margin:0">從 GPU 節點佈建到 TP=2 比較，每個都有要產出的證據。</p></a>
+    <a class="card" href={u('troubleshooting/')}><h3 style="margin-top:0">{SCENARIOS.length} 個排查情境</h3><p class="small" style="margin:0">節點、runtime、serving、效能與擴縮的常見故障。</p></a>
+    <a class="card" href={u('calculators/')}><h3 style="margin-top:0">VRAM 與成本計算器</h3><p class="small" style="margin:0">估算模型放不放得下、每百萬 token 多少錢。</p></a>
+    <a class="card" href={u('benchmark/')}><h3 style="margin-top:0">Benchmark 方法</h3><p class="small" style="margin:0">怎麼做出可重現、可比較的結果。</p></a>
+  </div>
+</Base>
+
+<script>
+  import { store } from '../scripts/store';
+  import { ALL_OBJECTIVES } from '../data/chapters';
+  const total = ALL_OBJECTIVES.length;
+  const p0 = new Set(ALL_OBJECTIVES.filter((o) => o.p === 'P0').map((o) => o.id));
+  function render() {
+    const done = store.get<string[]>('obj', []).filter((id) => ALL_OBJECTIVES.some((o) => o.id === id));
+    document.getElementById('obj-done')!.textContent = String(done.length);
+    document.getElementById('obj-p0')!.textContent = String(done.filter((id) => p0.has(id)).length);
+    (document.getElementById('obj-bar') as HTMLElement).style.width = `${(done.length / total) * 100}%`;
+    const last = store.get<{ href: string; title: string } | null>('last', null);
+    const resume = document.getElementById('resume')!;
+    if (last) { const a = document.getElementById('resume-link') as HTMLAnchorElement; a.href = last.href; a.textContent = last.title; resume.hidden = false; }
+    else resume.hidden = true;
+  }
+  document.getElementById('reset-all')?.addEventListener('click', () => {
+    if (!confirm('清除所有學習進度（目標勾選、已完成頁面、Lab 勾選）？')) return;
+    ['obj', 'done', 'last', 'labs'].forEach((k) => store.remove(k));
+    document.dispatchEvent(new CustomEvent('aig:reset'));
+    render();
+  });
+  render();
+</script>

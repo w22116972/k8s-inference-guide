@@ -1,0 +1,124 @@
+---
+// Step-through comparison of static vs continuous batching (VISUALIZATION.md §4.5: prev / next / replay,
+// step text, reduced motion shows the final state). Simplified model: one decode step = one column,
+// each request needs a fixed number of steps, the batch has 4 slots.
+import Figure from './Figure.astro';
+const COLS = 10;
+const ROWS = 4;
+const cw = 48, ch = 34, left = 64, top = 28;
+const width = left + COLS * cw + 8;
+const height = top + ROWS * ch + 34;
+---
+<Figure id="D1" title="Static batching vs continuous batching" takeaway="Static batching 要等整批最長的請求結束才能換下一批；continuous batching 每一步都能補進新請求，同樣 4 個 slot 更早完成全部 6 個請求。"
+  summary="六個請求 A 到 F，需要的 decode 步數分別是 6、2、3、5、4、3，batch 有 4 個 slot。Static batching：A、B、C、D 一起跑 6 步，B 和 C 提早結束後 slot 空著；第 7 步才開始 E、F，第 10 步全部完成。Continuous batching：B 在第 2 步結束，E 第 3 步補進；C 在第 3 步結束，F 第 4 步補進；全部在第 6 步完成，slot 幾乎沒有閒置。"
+  illustrative wide>
+  <div class="batching" data-cols={COLS}>
+    <div class="steps-ctl no-print" role="group" aria-label="動畫控制">
+      <button class="btn small" type="button" data-mode="static" aria-pressed="true">Static</button>
+      <button class="btn small" type="button" data-mode="continuous" aria-pressed="false">Continuous</button>
+      <button class="btn small" type="button" data-act="prev" aria-label="上一步">← 上一步</button>
+      <button class="btn small" type="button" data-act="next" aria-label="下一步">下一步 →</button>
+      <button class="btn small" type="button" data-act="replay">重播</button>
+      <output aria-live="polite">步驟 0 / {COLS}</output>
+    </div>
+    <svg class="step-svg" viewBox={`0 0 ${width} ${height}`} role="img" aria-label="Batch slot 時間軸">
+      {Array.from({ length: ROWS }, (_, r) => (
+        <text class="t2" x="8" y={top + r * ch + 21}>slot {r + 1}</text>
+      ))}
+      {Array.from({ length: COLS }, (_, c) => (
+        <text class="t2" x={left + c * cw + cw / 2} y={top - 10} text-anchor="middle">{c + 1}</text>
+      ))}
+      {Array.from({ length: ROWS }, (_, r) => Array.from({ length: COLS }, (_, c) => (
+        <g>
+          <rect class="slot f-surface2" data-r={r} data-c={c} x={left + c * cw + 2} y={top + r * ch + 2} width={cw - 4} height={ch - 4} rx="5" />
+          <text class="t slot-label" data-r={r} data-c={c} x={left + c * cw + cw / 2} y={top + r * ch + 22} text-anchor="middle"></text>
+        </g>
+      )))}
+      <text class="t2" x={left} y={height - 8}>decode step →（灰色 = slot 閒置）</text>
+    </svg>
+    <p class="step-text" aria-live="polite"></p>
+  </div>
+</Figure>
+
+<script>
+  type Cell = string | null;
+  // Request -> number of decode steps it needs.
+  const NEED: Record<string, number> = { A: 6, B: 2, C: 3, D: 5, E: 4, F: 3 };
+  const ORDER = ['A', 'B', 'C', 'D', 'E', 'F'];
+
+  function simulate(mode: 'static' | 'continuous', cols: number, rows: number): Cell[][] {
+    const grid: Cell[][] = Array.from({ length: rows }, () => Array(cols).fill(null));
+    const queue = [...ORDER];
+    const left: Record<string, number> = { ...NEED };
+    const slots: Cell[] = Array(rows).fill(null);
+    for (let c = 0; c < cols; c++) {
+      const batchDone = slots.every((s) => s === null);
+      for (let r = 0; r < rows; r++) {
+        if (slots[r] === null && queue.length && (mode === 'continuous' || batchDone)) slots[r] = queue.shift()!;
+      }
+      for (let r = 0; r < rows; r++) {
+        const id = slots[r];
+        if (!id) continue;
+        grid[r][c] = id;
+        left[id]--;
+      }
+      for (let r = 0; r < rows; r++) {
+        const id = slots[r];
+        if (id && left[id] === 0) slots[r] = null;
+      }
+    }
+    return grid;
+  }
+
+  const TEXT: Record<'static' | 'continuous', (step: number, done: number) => string> = {
+    static: (s, d) => s === 0 ? 'Static：A、B、C、D 組成一批。按「下一步」逐步前進。'
+      : s <= 6 ? `第 ${s} 步：這一批還沒全部結束，B、C 結束後的 slot 只能空著；E、F 在外面排隊。已完成 ${d} 個請求。`
+      : `第 ${s} 步：上一批在第 6 步才全部結束，E、F 現在才開始。已完成 ${d} 個請求。`,
+    continuous: (s, d) => s === 0 ? 'Continuous：每一步結束後，空出來的 slot 立刻補進排隊中的請求。'
+      : `第 ${s} 步：${s === 3 ? 'B 剛結束，E 補進來。' : s === 4 ? 'C 剛結束，F 補進來。' : '空 slot 立刻被補上。'}已完成 ${d} 個請求。`,
+  };
+
+  document.querySelectorAll<HTMLElement>('.batching').forEach((root) => {
+    const cols = Number(root.dataset.cols);
+    const rows = 4;
+    let mode: 'static' | 'continuous' = 'static';
+    let step = 0;
+    const out = root.querySelector('output')!;
+    const text = root.querySelector('.step-text')!;
+    const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    function doneBy(grid: Cell[][], s: number) {
+      return ORDER.filter((id) => {
+        let count = 0;
+        for (let c = 0; c < s; c++) for (let r = 0; r < rows; r++) if (grid[r][c] === id) count++;
+        return count === NEED[id];
+      }).length;
+    }
+    function render() {
+      const grid = simulate(mode, cols, rows);
+      root.querySelectorAll<SVGRectElement>('rect.slot').forEach((rect) => {
+        const r = Number(rect.dataset.r), c = Number(rect.dataset.c);
+        const id = c < step ? grid[r][c] : null;
+        rect.setAttribute('class', `slot ${id ? (['A', 'B', 'C', 'D'].includes(id) ? 'f-ctl-soft' : 'f-gpu-soft') : 'f-surface2'}`);
+      });
+      root.querySelectorAll<SVGTextElement>('text.slot-label').forEach((t) => {
+        const r = Number(t.dataset.r), c = Number(t.dataset.c);
+        t.textContent = c < step ? (grid[r][c] ?? '') : '';
+      });
+      out.textContent = `步驟 ${step} / ${cols}`;
+      text.textContent = TEXT[mode](step, doneBy(grid, step));
+      root.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.mode === mode)));
+    }
+    root.addEventListener('click', (e) => {
+      const b = (e.target as HTMLElement).closest('button');
+      if (!b) return;
+      if (b.dataset.mode) { mode = b.dataset.mode as typeof mode; step = reduced ? cols : 0; }
+      if (b.dataset.act === 'next') step = Math.min(cols, step + 1);
+      if (b.dataset.act === 'prev') step = Math.max(0, step - 1);
+      if (b.dataset.act === 'replay') step = reduced ? cols : 0;
+      render();
+    });
+    if (reduced) step = cols;
+    render();
+  });
+</script>

@@ -1,0 +1,10 @@
+---
+// Interview question: model answer in English (as said in an interview) + a weak answer to avoid.
+interface Props { q: string; weak?: string }
+const { q, weak } = Astro.props;
+---
+<details class="qa">
+  <summary>{q}</summary>
+  <div class="answer-en"><slot /></div>
+  {weak && <p class="weak"><strong>弱回答：</strong>{weak}</p>}
+</details>

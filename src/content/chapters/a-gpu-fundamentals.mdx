@@ -1,0 +1,167 @@
+---
+title: GPU 與推論基礎
+description: 先建立判斷力：一個模型放不放得下、為什麼 decode 慢、driver 和 CUDA 版本怎麼對。後面每一章的排查都會回到這裡的模型。
+---
+import Callout from '../../components/Callout.astro';
+import Mermaid from '../../components/Mermaid.astro';
+import QA from '../../components/QA.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## GPU 和 CPU 差在哪
+
+CPU 有少數幾個很強的核心，擅長分支多、延遲敏感的工作。GPU 有幾十到上百個 **SM（Streaming Multiprocessor）**，每個 SM 同時跑大量執行緒，擅長「同一個運算套用在大量資料上」，矩陣乘法正是這種工作。
+
+推論時要記住四個硬體量：
+
+| 量 | 意義 | 推論中決定什麼 |
+|---|---|---|
+| SM 數量與時脈 | 一般運算能力 | 前處理、attention 等非矩陣運算 |
+| Tensor Core | 專做矩陣乘加的單元，支援的精度依世代而定 | prefill 的速度（運算密集） |
+| VRAM 容量 | GPU 記憶體大小 | 模型放不放得下、KV cache 能放多少 token |
+| Memory bandwidth | 每秒能讀寫 VRAM 多少 bytes | decode 的速度（每個 token 都要讀一次 weights） |
+
+AWS 上常見的推論 GPU（數字取自 NVIDIA 規格表，為約略值）：
+
+| Instance 系列 | GPU | VRAM | 記憶體頻寬 | 備註 |
+|---|---|---|---|---|
+| g4dn | T4 | 16 GB GDDR6 | 約 320 GB/s | Turing，不支援 BF16 |
+| g5 | A10G | 24 GB GDDR6 | 約 600 GB/s | Ampere |
+| g6 | L4 | 24 GB GDDR6 | 約 300 GB/s | Ada，Tensor Core 支援 FP8；本站 lab 主力 |
+| g6e | L40S | 48 GB GDDR6 | 約 864 GB/s | Ada |
+| p4d | A100 40GB ×8 | 40 GB HBM2 | 約 1.6 TB/s | NVLink、EFA |
+| p5 | H100 80GB ×8 | 80 GB HBM3 | 約 3.35 TB/s | NVLink、EFA |
+
+<Callout kind="info" label="面試重點">
+L4 的 VRAM 和 A10G 一樣大，但頻寬只有一半左右。對 decode 為主的工作，L4 每張卡的 token/s 不一定比較高；它的優勢是價格與功耗。選卡要看工作是「放不下」還是「讀太慢」。
+</Callout>
+
+## Driver、CUDA 與容器的相容性
+
+GPU 軟體堆疊從下到上分成幾層，每層由不同的人負責：
+
+<Mermaid id="A1" title="NVIDIA 軟體堆疊與責任邊界" takeaway="主機提供 kernel driver 和 libcuda；容器只帶 CUDA runtime 與函式庫，而且不能比 driver 支援的版本新。"
+summary="由下而上：GPU 硬體；主機上的 NVIDIA kernel driver；主機上的 CUDA user-mode driver（libcuda）；NVIDIA Container Toolkit 把裝置與 libcuda 注入容器；容器內有 CUDA runtime、cuBLAS、NCCL 等函式庫；再上面是 PyTorch 與 vLLM。主機層由 AMI 或 GPU Operator 負責，容器層由 image 負責。"
+code={`flowchart BT
+  HW[GPU 硬體]:::node
+  KD["Kernel driver<br/>nvidia.ko"]:::control
+  UD["CUDA user-mode driver<br/>libcuda.so"]:::control
+  TK["Container Toolkit / CDI<br/>注入裝置與 libcuda"]:::control
+  RT["容器內：CUDA runtime<br/>cuBLAS、NCCL"]:::storage
+  APP["PyTorch → vLLM"]:::storage
+  HW --> KD --> UD --> TK --> RT --> APP`} />
+
+- **Driver 決定上限**：`nvidia-smi` 右上角的 `CUDA Version` 是這個 driver 支援的最高 CUDA 版本，不是已安裝的 CUDA。
+- **容器內的 CUDA runtime 不能比它新**。vLLM image 會標明它用的 CUDA 版本，部署前要和節點 driver 對照（CUDA 有 minor version compatibility 與 forward-compat 套件等例外，細節見 References 的 CUDA compatibility）。
+- **Toolkit 負責注入**：容器本身不帶 driver，執行時由 NVIDIA Container Toolkit（runtime hook 或 CDI）把 `/dev/nvidia*` 和 `libcuda.so` 從主機掛進去。
+- **在 EKS 上**：GPU 版的 EKS AMI（AL2023 NVIDIA、Bottlerocket NVIDIA）已經內建 driver 和 toolkit。GPU Operator 這時只該管 device plugin、GFD、DCGM exporter 等元件，不要再裝一次 driver（見 [Chapter B](../b-k8s-gpu/)）。
+
+## 記憶體估算：放不放得下
+
+部署前一定要先算。啟動時的 VRAM 大致分成三塊：
+
+```text
+VRAM 需求 ≈ model weights + KV cache + runtime overhead（activation、CUDA graph、通訊 buffer）
+
+weights        = 參數量 × 每個參數的 bytes
+KV cache/token = 2 (K 和 V) × 層數 × KV heads × head_dim × 每個值的 bytes
+KV cache 總量  = KV cache/token × 同時存在的 token 數（約為 context 長度 × 並發數）
+```
+
+以 Qwen2.5-7B-Instruct（28 層、4 個 KV heads、head_dim 128、BF16）為例：
+
+```text
+weights        ≈ 7.61B × 2 bytes ≈ 15.2 GB
+KV cache/token = 2 × 28 × 4 × 128 × 2 bytes = 57,344 bytes ≈ 56 KiB
+8K context × 8 個並發 = 65,536 tokens → 65,536 × 56 KiB ≈ 3.5 GiB
+```
+
+放在 24 GB 的 L4 上：vLLM 預設 `gpu_memory_utilization=0.9`，約 20 GiB 可用；扣掉約 14.2 GiB 的 weights 和 1–2 GiB 的 overhead，KV cache 大約剩 4–5 GiB。所以 7B BF16 在單張 L4 上「放得下，但並發和 context 很有限」。這就是 Lab 12 要比較 TP=2 的原因。
+
+<Callout kind="simple">
+Overhead 依模型、batch 設定與是否啟用 CUDA graph 而變，這裡用 1–2 GiB 粗估。實際數字以 vLLM 啟動 log 印出的「可用 KV cache 容量」為準。
+</Callout>
+
+**影響最大的兩個參數**：`max_model_len`（每條序列最多多少 token）和並發數。兩者相乘就是 KV cache 要能放的 token 數。另外，KV heads 越少（GQA、MQA）KV cache 越小：同樣是 7B 等級的模型，KV heads 從 32 降到 4，KV cache 就小 8 倍。
+
+可以用 [VRAM 計算器](../../calculators/) 換不同模型、精度與 context 試算。
+
+## Tokenization、prefill、decode 與 streaming
+
+一個請求在 GPU 上分成兩個性質完全不同的階段：
+
+<Mermaid id="A2" title="一個 chat completion 請求的生命週期" takeaway="Prefill 一次處理整段 prompt，決定 TTFT；decode 一次產生一個 token，決定 ITL。Streaming 只是把每個 token 立刻送回去。"
+summary="Client 送出請求到 vLLM API server；API server 做 tokenization 後交給 engine；engine 排程，做一次 prefill，算出整段 prompt 的 KV cache 並產生第一個 token，這時 client 收到第一個 SSE 事件，這段時間就是 TTFT；接著每次 decode 讀取 weights 與 KV cache 產生一個 token，透過 SSE 送回，兩個 token 的間隔是 ITL；直到遇到結束 token 或 max_tokens。"
+code={`sequenceDiagram
+  participant C as Client
+  participant A as API server
+  participant E as Engine（GPU）
+  C->>A: POST /v1/chat/completions（stream=true）
+  A->>A: tokenization（CPU）
+  A->>E: 排入 scheduler
+  E->>E: prefill：整段 prompt → KV cache
+  E-->>C: 第一個 token（TTFT）
+  loop 每個 decode step
+    E->>E: 讀 weights + KV cache → 1 個 token
+    E-->>C: SSE data（間隔 = ITL）
+  end
+  E-->>C: data: [DONE]`} />
+
+- **Tokenization**：在 CPU 上把文字切成 token id。長 prompt 或 CPU 被 limit 卡住時，這段也會拉長 TTFT。
+- **Prefill**：一次把整段 prompt 送進模型，所有 token 平行計算，是 **compute-bound**（Tensor Core 忙）。Prompt 越長，TTFT 越長。
+- **Decode**：每一步只產生一個 token，但要讀一次全部 weights 和這條序列的 KV cache，是 **memory-bandwidth-bound**。把多條序列放在同一批一起 decode，才能讓同一次 weights 讀取服務更多請求。
+- **Streaming**：OpenAI 相容 API 用 Server-Sent Events（SSE）每產生一個 token 就送一次。使用者感受到的是 TTFT 與 ITL，不是整體延遲。
+
+**Decode 速度的上限**可以用頻寬粗估：batch 為 1 時，每個 token 至少要讀一次 weights，所以 token/s 不會超過「頻寬 ÷ weights 大小」。L4 約 300 GB/s，7B BF16 約 15.2 GB，單一序列的理論上限約每秒 20 個 token；1.5B 模型（約 3.1 GB）約每秒 97 個 token。實際值會更低，但這個估算能快速判斷 benchmark 結果是否合理。
+
+## 精度與量化
+
+| 格式 | 每個值的 bytes | 說明 |
+|---|---|---|
+| FP32 | 4 | 訓練時的傳統精度，推論很少用 |
+| FP16 | 2 | 範圍較窄，數值可能溢位 |
+| BF16 | 2 | 和 FP32 一樣的指數範圍，現代模型多以 BF16 發布；T4 不支援 |
+| FP8（E4M3/E5M2） | 1 | Hopper、Ada 的 Tensor Core 有硬體加速 |
+| INT8 | 1 | weights 或 activations 量化 |
+| INT4（AWQ、GPTQ 等） | 0.5 | 多半是 weight-only，計算前先 dequantize |
+
+<Callout kind="warn" label="「支援」不等於「加速」">
+INT4 weight-only 量化讓 weights 小 4 倍，decode 要讀的 bytes 也少了，所以通常變快；但矩陣乘法仍是 dequantize 後用 FP16/BF16 算，Tensor Core 沒有跑 INT4。反過來，FP8 在 L4、H100 上有硬體加速，在 A10G 上則沒有。面試時要分清楚「省記憶體與頻寬」和「運算變快」是兩件事。
+</Callout>
+
+量化一定要另外驗證準確度：同一個量化方法用在不同模型，損失可能差很多。Lab 08 的 P1 部分會比較量化與 baseline，並註明準確度沒有在本 lab 中評估。
+
+## 互連：PCIe、NVLink、NCCL、RDMA、EFA
+
+這節是 P1（概念層級）。多 GPU 推論的效能取決於 GPU 之間交換資料有多快：
+
+| 名詞 | 是什麼 | 何時重要 |
+|---|---|---|
+| PCIe | GPU 和 CPU、GPU 和 GPU（沒有 NVLink 時）的通道；Gen4 x16 單向約 32 GB/s | L4 多卡（g6.12xlarge）只能走 PCIe |
+| NVLink | GPU 之間的直連，頻寬是 PCIe 的數倍到數十倍 | A100、H100 機型；TP 的效能關鍵 |
+| NCCL | NVIDIA 的集體通訊函式庫（all-reduce、all-gather） | TP 每一層都要做 all-reduce |
+| RDMA | 不經過 CPU 直接存取遠端記憶體 | 多節點訓練與推論 |
+| EFA | AWS 的低延遲網路介面，提供類似 RDMA 的能力 | p4d、p5 的多節點工作 |
+
+**實際影響**：TP=2 在 L4 上每一層都要經 PCIe 交換結果，模型小時通訊成本可能大於省下的運算（[排查情境 09](../../troubleshooting/multi-gpu-slower/)）。
+
+## 面試問答
+
+<QA q="How do you estimate whether a model fits on a GPU?" weak="7B 參數乘 2 bytes 是 14 GB，24 GB 的卡放得下。">
+I add three parts: weights, which is parameter count times bytes per parameter; KV cache, which is 2 × layers × KV heads × head dimension × bytes, multiplied by the number of tokens I need to hold — roughly max context times concurrency; and runtime overhead for activations and CUDA graphs. For a 7B BF16 model on a 24 GB L4, the weights alone are about 15 GB, so it loads, but the KV cache budget is only a few GiB, which caps concurrency and context length. I then confirm against the KV cache capacity that vLLM logs at startup.
+</QA>
+
+<QA q="Why is decode usually memory-bandwidth bound?" weak="因為 GPU 不夠快。">
+Each decode step generates one token per sequence, but it still has to read all the weights and that sequence's KV cache from VRAM. The arithmetic per byte read is low, so the step time is dominated by memory reads. Batching more sequences into the same step reuses the same weight reads, which is why continuous batching raises throughput, and why a GPU with more bandwidth decodes faster even with similar compute.
+</QA>
+
+<QA q="nvidia-smi on the host says CUDA 12.x but the container fails. What do you check?" weak="重裝 CUDA。">
+The CUDA version in nvidia-smi is the maximum the driver supports, not what is installed. I check which CUDA runtime the image was built against, whether it is newer than the driver supports, and whether the container actually received the device and libcuda — that is, the pod requested nvidia.com/gpu and the container toolkit or CDI injected it. On EKS GPU AMIs the driver and toolkit come with the AMI, so I also make sure the GPU Operator is not installing a second driver.
+</QA>
+
+## 小測驗
+
+<Quiz id="ch-a" items={[
+  { q: 'Qwen2.5-1.5B（28 層、2 個 KV heads、head_dim 128、BF16）每個 token 的 KV cache 約多大？', options: ['7 KiB', '28 KiB', '112 KiB', '1.5 MiB'], answer: 1, explain: '2 × 28 × 2 × 128 × 2 bytes = 28,672 bytes ≈ 28 KiB。' },
+  { q: '同一張 GPU 上，下列哪個改變最可能提高 decode 的總吞吐量？', options: ['增加同時 decode 的序列數', '把 max_model_len 調大', '換成 FP32', '關掉 streaming'], answer: 0, explain: 'Decode 受頻寬限制；batch 變大能讓一次 weights 讀取服務更多序列。' },
+  { q: 'INT4 weight-only 量化在 A10G 上主要帶來什麼？', options: ['Tensor Core 以 INT4 計算，運算快 4 倍', 'weights 變小、decode 讀取量變少', '準確度一定不變', 'KV cache 自動變成 INT4'], answer: 1, explain: '它減少記憶體與頻寬需求；計算仍是 dequantize 後用 FP16/BF16，準確度要另外驗證。' },
+]} />

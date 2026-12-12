@@ -1,0 +1,36 @@
+{
+  "name": "ai-infra-guide",
+  "type": "module",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AI Infrastructure learning website: GPU on Kubernetes, vLLM serving, inference performance, autoscaling and cost (static, Astro)",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "check": "astro check",
+    "test:unit": "vitest run",
+    "test:links": "node tests/check-links.mjs",
+    "test:e2e": "node tests/e2e.mjs",
+    "test": "vitest run && astro build && node tests/check-links.mjs",
+    "test:all": "npm run check && npm test && npm run test:e2e"
+  },
+  "dependencies": {
+    "@astrojs/mdx": "^8.2.0",
+    "astro": "^7.5.1",
+    "mermaid": "^12.4.1"
+  },
+  "devDependencies": {
+    "@astrojs/check": "^0.9.12",
+    "@types/node": "^26.6.12",
+    "playwright-core": "^1.66.0",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.2"
+  },
+  "engines": {
+    "node": ">=22.23.4"
+  },
+  "overrides": {
+    "css-what": "^8.1.0"
+  }
+}

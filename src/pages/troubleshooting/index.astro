@@ -1,0 +1,45 @@
+---
+import Base from '../../layouts/Base.astro';
+import Mermaid from '../../components/Mermaid.astro';
+import { SCENARIOS, LAYER_LABEL, type Layer } from '../../data/scenarios';
+import { md } from '../../lib/md';
+import { u } from '../../lib/url';
+const layers = Object.keys(LAYER_LABEL) as Layer[];
+---
+<Base title="排查總覽" navKey="ts" crumbs={[{ label: '排查' }]}>
+  <h1>12 個排查情境</h1>
+  <p class="lead">每個情境都用同一條推理鏈：症狀 → 假設 → 證據（指令與要看什麼）→ 原因 → 緩解 → 驗證 → 下次怎麼更早發現。面試時照這個順序講，比直接說答案更有說服力。</p>
+
+  <Mermaid id="T2" title="從症狀找起點" takeaway="先判斷問題在依賴鏈的哪一段：節點有沒有 GPU、Pod 有沒有排上去、容器能不能用、服務有沒有 ready、延遲卡在哪。"
+  summary="GPU Pod 異常時，先看 Pod 狀態。Pending：看節點 allocatable 有沒有 GPU，沒有是情境 1，有則是情境 2。Running 但不 Ready：容器看不到 GPU 是情境 3，模型載入 OOM 是情境 4，其他是情境 10。被重啟且 OOMKilled 是情境 6。Ready 但很慢：TTFT 高是情境 8，吞吐量低是情境 7，有 preemption 是情境 5。"
+  code={`flowchart TD
+  S{GPU Pod 狀態}:::control
+  S -->|Pending| A{allocatable 有 GPU?}:::control
+  A -->|沒有| T1[01 沒有可分配 GPU]:::failure
+  A -->|有| T2[02 Pod Pending]:::failure
+  S -->|Running 不 Ready| B{log 顯示}:::control
+  B -->|NVML / no device| T3[03 容器看不到 GPU]:::failure
+  B -->|CUDA OOM| T4[04 啟動 OOM]:::failure
+  B -->|下載 / 載入中| T10[10 服務不 Ready]:::failure
+  S -->|OOMKilled| T6[06 主機 RAM]:::failure
+  S -->|Ready 但慢| C{哪個指標}:::control
+  C -->|TTFT 高| T8[08 排隊 / prefill]:::failure
+  C -->|吞吐量低| T7[07 batch 太小]:::failure
+  C -->|preemption| T5[05 KV cache 不足]:::failure`} />
+
+  <p class="small muted">標 <span class="chip p0">core</span> 的是時間有限時優先重現的 6 個案例（至少做 3 個）。故障只注入自己的 lab 叢集，不要注入共用或正式的 workload。</p>
+  {layers.map((l) => (
+    <>
+      <h2>{LAYER_LABEL[l]}</h2>
+      <div class="grid">
+        {SCENARIOS.filter((s) => s.layer === l).map((s) => (
+          <a class="card" href={u(`troubleshooting/${s.slug}/`)}>
+            <span class="small muted">情境 {String(s.n).padStart(2, '0')} {s.core && <span class="chip p0">core</span>}</span>
+            <h3 style="margin:.2em 0 .3em">{s.title}</h3>
+            <p class="small" style="margin:0" set:html={md(s.symptom)} />
+          </a>
+        ))}
+      </div>
+    </>
+  ))}
+</Base>

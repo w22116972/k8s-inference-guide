@@ -1,0 +1,165 @@
+---
+title: 可觀測性與可靠性
+description: 從硬體、Kubernetes、serving 到成本四層指標，正確計算延遲分位數，設計能抓到 SLO 違反與 OOM 的告警，並用受控故障練習排查與 RCA。
+---
+import Callout from '../../components/Callout.astro';
+import Mermaid from '../../components/Mermaid.astro';
+import QA from '../../components/QA.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## 四層指標
+
+<Mermaid id="F1" title="指標從哪裡來" takeaway="每一層回答不同的問題：硬體健不健康、Pod 有沒有被排上去、使用者等了多久、每個 token 花多少錢。"
+summary="DCGM exporter 在每個 GPU 節點輸出硬體指標；kube-state-metrics 與 kubelet/cAdvisor 輸出 Kubernetes 物件與容器資源指標；vLLM 的 /metrics 輸出延遲、佇列、KV cache 與 token 計數；Prometheus 抓取全部並用 recording rule 算出成本；Grafana 顯示 dashboard，Alertmanager 發送告警，KEDA 讀取查詢結果擴縮。"
+code={`flowchart LR
+  DC["DCGM exporter<br/>硬體"]:::node
+  KS["kube-state-metrics<br/>cAdvisor"]:::control
+  VL["vLLM /metrics<br/>serving"]:::network
+  PR[("Prometheus<br/>+ recording rules")]:::state
+  GF[Grafana]:::external
+  AM[Alertmanager]:::external
+  KD[KEDA]:::control
+  PR -->|scrape| DC
+  PR -->|scrape| KS
+  PR -->|scrape| VL
+  GF --> PR
+  AM -.-> PR
+  KD -->|query| PR`} />
+
+## DCGM exporter：GPU 硬體指標
+
+| 指標 | 意義 | 注意 |
+|---|---|---|
+| `DCGM_FI_DEV_GPU_UTIL` | 取樣期間有 kernel 在執行的時間比例 | 不代表 SM 都在忙；不適合當效率或擴縮指標 |
+| `DCGM_FI_PROF_SM_ACTIVE` | SM 至少有一個 warp 在跑的比例 | Profiling 指標，需要 GPU 與設定支援 |
+| `DCGM_FI_PROF_DRAM_ACTIVE` | 記憶體介面忙碌的比例 | decode 為主時會很高 |
+| `DCGM_FI_DEV_FB_USED` / `FB_FREE` | Framebuffer（VRAM）用量，MiB | vLLM 啟動時就預先配置，用量會一直很高，這是正常的 |
+| `DCGM_FI_DEV_GPU_TEMP` | GPU 溫度 | 搭配功耗看是否降頻 |
+| `DCGM_FI_DEV_POWER_USAGE` | 功耗（W） | |
+| `DCGM_FI_DEV_XID_ERRORS` | 最近一次 XID 錯誤代碼 | 非 0 時要看代碼判斷是否為硬體問題 |
+
+<Callout kind="info" label="VRAM 用量一直很高不是問題">
+vLLM 依 `gpu_memory_utilization` 在啟動時就把 KV cache 空間配置好，所以 `FB_USED` 幾乎固定在 90% 左右。要知道 KV cache 實際用了多少，看 vLLM 的 `kv_cache_usage_perc`，不是 DCGM。
+</Callout>
+
+## vLLM 指標
+
+指標名稱依版本而異；部署後先 `curl localhost:8000/metrics` 確認實際名稱，再寫 dashboard 與告警。下表是 v0.35 系列的名稱：
+
+| 指標 | 型別 | 用途 |
+|---|---|---|
+| `vllm:time_to_first_token_seconds` | histogram | TTFT 分布 |
+| `vllm:inter_token_latency_seconds` | histogram | ITL 分布（舊版用 `vllm:time_per_output_token_seconds`） |
+| `vllm:e2e_request_latency_seconds` | histogram | 端到端延遲 |
+| `vllm:request_queue_time_seconds` | histogram | 在 vLLM 內排隊的時間 |
+| `vllm:num_requests_running` / `num_requests_waiting` | gauge | 正在跑 / 排隊中的請求數；擴縮訊號 |
+| `vllm:kv_cache_usage_perc` | gauge | KV cache 佔用（0–1；舊版是 `gpu_cache_usage_perc`） |
+| `vllm:num_preemptions_total` | counter | Preemption 次數 |
+| `vllm:prompt_tokens_total` / `generation_tokens_total` | counter | 輸入 / 輸出 token 數；吞吐量與成本的分母 |
+| `vllm:request_success_total` | counter | 依 `finished_reason` 分類的完成數 |
+
+## 正確計算延遲分位數
+
+```promql
+# p95 TTFT（每個模型），5 分鐘視窗
+histogram_quantile(0.95,
+  sum by (le, model_name) (rate(vllm:time_to_first_token_seconds_bucket[5m])))
+```
+
+<Callout kind="bad" label="三個常見錯誤">
+1. **平均各 Pod 的分位數**：`avg(histogram_quantile(...))` 在數學上沒有意義。要先把各 Pod 的 bucket `sum` 起來（保留 `le`），再算分位數。
+2. **忘了 `rate`**：bucket 是累計 counter，直接拿來算會得到「從啟動到現在」的分布。
+3. **忽略 bucket 邊界**：`histogram_quantile` 在 bucket 之間做線性內插，精度受 bucket 劃分限制。SLO 門檻最好剛好落在某個 bucket 邊界上，或改用「低於門檻的比例」來表達 SLO。
+</Callout>
+
+```promql
+# 用比例表達 SLO：TTFT 在 1 秒內的請求比例（le="1.0" 需要是實際存在的 bucket 邊界）
+sum(rate(vllm:time_to_first_token_seconds_bucket{le="1.0"}[5m]))
+  / sum(rate(vllm:time_to_first_token_seconds_count[5m]))
+```
+
+三個 dashboard（JSON 在 ai-infra-lab 的 `observability/dashboards/`）：
+
+- **GPU 基礎設施**：各 GPU 的 util、SM active、DRAM active、VRAM、溫度、功耗、XID；GPU 節點數與 allocatable。
+- **推論效能**：p50/p95 TTFT、ITL、E2E，running/waiting，KV cache 使用率，preemption，tokens/sec，錯誤率。
+- **成本**：GPU 節點數 × 每小時價格（價格是設定值，不是即時查詢），每百萬 output token 成本。
+
+## 告警設計
+
+告警只發給需要有人處理的狀況，並附上 runbook 連結：
+
+| 告警 | 條件（概念） | 為什麼 |
+|---|---|---|
+| TTFT SLO 違反 | p95 TTFT 超過門檻持續 10 分鐘 | 使用者已經受影響 |
+| 持續排隊 | `num_requests_waiting` 大於 0 持續 10 分鐘 | 容量不足的早期訊號 |
+| Preemption | preemption rate 大於 0 持續 10 分鐘 | KV cache 不夠 |
+| Kubernetes OOMKilled | GPU namespace 的容器 terminated reason 為 OOMKilled | 主機 RAM 不足（不是 VRAM） |
+| CUDA OOM | log 出現 `CUDA out of memory`（log-based） | Prometheus 指標抓不到 process 內的例外 |
+| GPU XID | `DCGM_FI_DEV_XID_ERRORS` 非 0 | 可能是硬體或 driver 問題，考慮隔離節點 |
+| GPU Pod 長時間 Pending | 有 GPU request 的 Pod Pending 超過 15 分鐘 | 容量、quota 或排程設定問題 |
+| GPU 節點沒有 allocatable GPU | GPU 節點 Ready 但 allocatable 為 0 | device plugin 或 driver 問題 |
+
+<Callout kind="warn" label="CUDA OOM 需要 log">
+CUDA OOM 是 Python 例外，process 可能因此退出（重啟次數會增加），但 Kubernetes 只會看到容器結束，不會標記 OOMKilled。可靠的偵測方式是 log：用 Loki 或 CloudWatch Logs 的查詢對 `CUDA out of memory` 告警。Lab 的 PrometheusRule 只能涵蓋「重啟次數增加」，log-based 告警寫在 runbook 中作為建議。
+</Callout>
+
+## 排查工具箱
+
+```bash
+# 節點層
+kubectl describe node <node> | grep -A10 -E "Allocatable|Conditions"
+kubectl get nodeclaims -o wide
+kubectl get events -A --sort-by=.lastTimestamp | tail -30
+
+# GPU Operator 元件
+kubectl get pods -n gpu-operator -o wide
+kubectl logs -n gpu-operator -l app=nvidia-device-plugin-daemonset --tail=50
+
+# 容器內
+kubectl exec <pod> -- nvidia-smi
+kubectl exec <pod> -- nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv
+kubectl exec <pod> -- nvidia-smi topo -m
+
+# Serving 層
+kubectl logs <pod> --previous | tail -100
+kubectl exec <pod> -- curl -s localhost:8000/metrics | grep -E "num_requests|kv_cache|preempt"
+```
+
+排查順序沿著依賴鏈往上：節點與 GPU 有沒有被看見 → Pod 有沒有被排上去 → 容器能不能用 GPU → 模型有沒有載入 → 延遲是在排隊、prefill 還是 decode。每一步都區分**觀察到的事實**、**推論**與**已確認的原因**。[12 個排查情境](../../troubleshooting/)都照這個格式寫。
+
+## 受控故障與 RCA
+
+在自己的 lab 叢集注入故障（絕不在共用或正式環境），每個案例產出一份 RCA：
+
+| 案例 | 注入方式 | 預期觀察 |
+|---|---|---|
+| Device plugin 消失 | 給節點加上 `nvidia.com/gpu.deploy.device-plugin=false` label | allocatable GPU 消失，新 Pod Pending |
+| 主機 RAM 不足 | 把 vLLM 的 memory limit 調到很低 | OOMKilled、重啟 |
+| 啟動 CUDA OOM | `max_model_len` 調到 KV cache 放不下 | 啟動失敗、log 有錯誤 |
+| 高並發 preemption | 並發遠高於 `max_num_seqs` 能承受的量 | preemption 增加、TTFT 上升 |
+| 啟動探針太短 | startupProbe 只給 30 秒 | CrashLoopBackOff |
+| 節點中斷 | 對 GPU 節點 `kubectl drain` | Pod 重新排程、冷啟動、錯誤率短暫上升 |
+
+**RCA 格式**（ai-infra-lab 的 `runbooks/rca-template.md`）：影響（誰、多久、多少請求）→ 時間線 → 偵測方式（哪個告警，或為什麼沒有告警）→ 根本原因（附證據）→ 緩解 → 驗證 → 後續改善。
+
+## 面試問答
+
+<QA q="How do you compute p95 latency across many vLLM pods?" weak="每個 Pod 算 p95，再取平均。">
+I sum the histogram bucket rates across pods while keeping the le label, and only then apply histogram_quantile — averaging per-pod quantiles is mathematically wrong. I use rate over a window such as five minutes because buckets are cumulative counters, and I keep in mind that the result is interpolated within buckets, so I align SLO thresholds with bucket boundaries or express the SLO as the fraction of requests under the threshold.
+</QA>
+
+<QA q="How would you alert on GPU out-of-memory?" weak="看 OOMKilled 指標就好。">
+There are two different OOMs. Kubernetes OOMKilled is the cgroup limit on host RAM, which kube-state-metrics exposes. CUDA OOM is an exception inside the process, so Kubernetes only sees a restart. For that I alert on the log line, for example with Loki or CloudWatch Logs, and also on restart rate. To get ahead of it, I watch KV cache usage and preemptions, which rise before requests start failing.
+</QA>
+
+<QA q="Tell me about a failure you reproduced and how you verified the fix." weak="我讀過很多排查文章。">
+In my lab I removed the device plugin from a GPU node by setting its deploy label to false. The node stayed Ready but allocatable GPUs dropped to zero and new vLLM pods stayed Pending; my alert on GPU nodes with zero allocatable fired. I traced it through the Operator pods to the label, restored it, confirmed allocatable came back and a test pod ran nvidia-smi, and wrote it up with the timeline, detection and the follow-up. It was a lab, so I describe it as a reproduction, not a production incident.
+</QA>
+
+## 小測驗
+
+<Quiz id="ch-f" items={[
+  { q: '計算多個 Pod 的 p95 TTFT，正確的 PromQL 結構是？', options: ['avg(histogram_quantile(0.95, rate(x_bucket[5m])))', 'histogram_quantile(0.95, sum by (le) (rate(x_bucket[5m])))', 'max(x_sum) / max(x_count)', 'histogram_quantile(0.95, x_bucket)'], answer: 1, explain: '先 sum（保留 le）再算分位數；bucket 要先取 rate。' },
+  { q: 'DCGM 顯示 VRAM 用量一直在 90%，代表？', options: ['快要 OOM', 'vLLM 啟動時預先配置了 KV cache 空間，這是正常的', 'GPU 故障', 'Memory leak'], answer: 1, explain: 'KV cache 實際用量要看 vLLM 的 kv_cache_usage_perc。' },
+  { q: 'CUDA OOM 為什麼不能只靠 kube-state-metrics 偵測？', options: ['它是 process 內的例外，不是 cgroup OOM', 'kube-state-metrics 不支援 GPU 節點', 'CUDA OOM 不會讓 process 結束', 'DCGM 會自動處理'], answer: 0, explain: 'Kubernetes 只會看到容器重啟；要靠 log 或 restart rate。' },
+]} />

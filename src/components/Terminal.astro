@@ -1,0 +1,14 @@
+---
+// Simulated terminal output. Preserves whitespace; plain <pre> text is the accessible equivalent.
+interface Props { cmd: string; output: string; title?: string; priv?: boolean; sim?: boolean }
+const { cmd, output, title, priv = false, sim = true } = Astro.props;
+---
+<div class="term" role="group" aria-label={`終端輸出:${title ?? cmd}${sim ? '(模擬資料)' : ''}`}>
+  <div class="term-bar">
+    <span class="cmd">$ {cmd}</span>
+    {priv && <span class="priv" title="需要 root 或特定 capability">needs privileges</span>}
+    {sim && <span class="sim">模擬資料 / illustrative</span>}
+    <button class="copy-btn" type="button" data-copy={cmd} aria-label={`複製指令 ${cmd}`}>複製</button>
+  </div>
+  <pre tabindex="0">{output}</pre>
+</div>

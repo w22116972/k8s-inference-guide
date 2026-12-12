@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.astro/
+.DS_Store
+*.log
+# Private source notes (target JD etc.); not published.
+ai-infrastructure-learning-objectives.md

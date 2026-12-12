@@ -1,0 +1,8 @@
+---
+import Base from '../layouts/Base.astro';
+import { u } from '../lib/url';
+---
+<Base title="找不到頁面" navKey="404">
+  <h1>找不到這個頁面</h1>
+  <p>網址可能打錯了，或頁面已經移動。回到 <a href={u()}>首頁</a>，或用上方的搜尋。</p>
+</Base>

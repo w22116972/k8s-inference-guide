@@ -1,0 +1,19 @@
+---
+export interface QuizItem { q: string; options: string[]; answer: number; explain: string }
+interface Props { items: QuizItem[]; id: string }
+const { items, id } = Astro.props;
+---
+<div class="quiz">
+  {items.map((q, i) => (
+    <form class="quiz-item" data-answer={String(q.answer)} data-explain={q.explain}>
+      <fieldset>
+        <legend>Q{i + 1}. {q.q}</legend>
+        {q.options.map((o, j) => (
+          <label><input type="radio" name={`${id}-${i}`} value={String(j)} /> <span>{o}</span></label>
+        ))}
+        <button class="btn small" type="submit">檢查答案</button>
+        <div class="feedback" role="status" aria-live="polite"></div>
+      </fieldset>
+    </form>
+  ))}
+</div>

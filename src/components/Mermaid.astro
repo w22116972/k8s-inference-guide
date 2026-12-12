@@ -1,0 +1,12 @@
+---
+// Mermaid diagram inside a Figure. The source is rendered in the browser with the shared theme
+// (viz-theme.mjs) and re-rendered when the theme changes. Role classes: control, state, node,
+// network, storage, external, failure (DESIGN.md §3). Solid arrow = sync call, dashed = watch/async.
+import Figure from './Figure.astro';
+interface Props { id: string; title: string; takeaway: string; summary: string; code: string }
+const { id, title, takeaway, summary, code } = Astro.props;
+---
+<Figure id={id} title={title} takeaway={takeaway} summary={summary}>
+  <div class="mermaid-host" data-mermaid={code.trim()} aria-hidden="true"></div>
+  <pre class="mermaid-fallback small">{code.trim()}</pre>
+</Figure>

@@ -1,0 +1,56 @@
+---
+import Base from '../../layouts/Base.astro';
+import Cmd from '../../components/Cmd.astro';
+import Callout from '../../components/Callout.astro';
+import { SCENARIOS, LAYER_LABEL, type Scenario } from '../../data/scenarios';
+import { chapterBySlug } from '../../data/chapters';
+import { md } from '../../lib/md';
+import { u } from '../../lib/url';
+
+export function getStaticPaths() {
+  return SCENARIOS.map((s) => ({ params: { slug: s.slug }, props: { s } }));
+}
+const { s } = Astro.props as { s: Scenario };
+const ch = chapterBySlug(s.chapter)!;
+const toc = [
+  { id: 'symptom', label: '症狀' }, { id: 'hypotheses', label: '假設' }, { id: 'evidence', label: '證據' },
+  { id: 'cause', label: '原因' }, { id: 'fix', label: '緩解' }, { id: 'verify', label: '驗證' }, { id: 'interview', label: '面試怎麼講' },
+];
+---
+<Base title={`${String(s.n).padStart(2, '0')} ${s.title}`} navKey={`ts-${s.slug}`} crumbs={[{ label: '排查', href: 'troubleshooting/' }, { label: s.title }]} toc={toc}>
+  <p class="small muted" style="margin:0">情境 {String(s.n).padStart(2, '0')} / {SCENARIOS.length} · {LAYER_LABEL[s.layer]} {s.core && <span class="chip p0">core</span>}</p>
+  <h1>{s.title}</h1>
+
+  <h2 id="symptom">症狀</h2>
+  <p set:html={md(s.symptom)} />
+
+  <h2 id="hypotheses">假設</h2>
+  <p class="small muted">先列出所有可能，再用證據排除。不要看到第一個符合的就停下來。</p>
+  <ol>{s.hypotheses.map((h) => <li set:html={md(h)} />)}</ol>
+
+  <h2 id="evidence">證據</h2>
+  <ol class="chain">
+    {s.checks.map((c) => (
+      <li>
+        <Cmd code={c.cmd} priv={c.priv} />
+        <span class="fact"><span class="lbl">看什麼</span><span set:html={md(c.look)} /></span>
+      </li>
+    ))}
+  </ol>
+
+  <h2 id="cause">原因</h2>
+  <Callout kind="info" label="已確認的原因要有證據"><p set:html={md(s.cause)} /></Callout>
+
+  <h2 id="fix">緩解</h2>
+  <ul>{s.fix.map((f) => <li set:html={md(f)} />)}</ul>
+
+  <h2 id="verify">驗證與預防</h2>
+  <dl class="kv">
+    <dt>驗證</dt><dd set:html={md(s.verify)} />
+    <dt>下次怎麼更早發現</dt><dd set:html={md(s.signal)} />
+  </dl>
+
+  <h2 id="interview">面試怎麼講</h2>
+  <p set:html={md(s.interview)} />
+  <p class="small">概念說明：<a href={u(`chapters/${ch.slug}/`)}>Chapter {ch.letter}. {ch.titleZh}</a> · 重現步驟：Lab 11 與 ai-infra-lab 的 <code>runbooks/</code>。</p>
+</Base>

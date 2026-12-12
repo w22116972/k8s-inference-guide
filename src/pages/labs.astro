@@ -1,0 +1,50 @@
+---
+import Base from '../layouts/Base.astro';
+import Callout from '../components/Callout.astro';
+import { LABS, LAB_REPO, labUrl } from '../data/labs';
+import { chapterBySlug } from '../data/chapters';
+import { u } from '../lib/url';
+---
+<Base title="12 個 Lab" navKey="labs" crumbs={[{ label: '12 個 Lab' }]}>
+  <h1>12 個 Lab，一個專案</h1>
+  <p class="lead">所有 lab 共用同一套平台：一個 EKS 叢集、Karpenter GPU NodePool、GPU Operator、兩個 vLLM 模型、Prometheus/Grafana、KEDA。程式碼、manifest、腳本與 runbook 在 <a href={LAB_REPO} rel="noopener">ai-infra-lab</a>。</p>
+
+  <Callout kind="warn" label="成本">
+    GPU instance 依小時計費。先在本機準備好 chart、腳本、模型設定與 dashboard，再開 GPU；做完立刻 <code>terragrunt destroy</code> 或把 NodePool 縮到 0。部署前確認 region 供應、GPU quota、當下價格、AMI 相容性與預算。本站不假設任何即時價格。
+  </Callout>
+
+  <p class="small muted">勾選表示已產出該 lab 的證據；進度存在這個瀏覽器。已完成 <strong id="lab-done">0</strong> / {LABS.length}。</p>
+  {LABS.map((l) => {
+    const ch = chapterBySlug(l.chapter)!;
+    return (
+      <div class="card" id={`lab-${l.id}`}>
+        <div style="display:flex;gap:10px;align-items:flex-start">
+          <input type="checkbox" class="lab-check" value={l.id} id={`labc-${l.id}`} style="margin-top:.45em;width:18px;height:18px;accent-color:var(--success)" aria-label={`Lab ${l.id} 已完成`} />
+          <div style="flex:1;min-width:0">
+            <h2 style="margin:0;font-size:1.1rem;border:0;padding:0">Lab {l.id} · {l.title}</h2>
+            <p class="small muted" style="margin:.2em 0 .6em">{l.hardware} · {l.week <= 4 ? `第 ${l.week} 週` : '時間允許時'} · <a href={u(`chapters/${ch.slug}/`)}>Chapter {ch.letter}</a></p>
+            <p style="margin:0 0 .4em"><strong>產出：</strong>{l.deliverable}</p>
+            <ul class="small" style="margin:0 0 .6em">{l.evidence.map((e) => <li>{e}</li>)}</ul>
+            <a class="btn small" href={labUrl(l)} rel="noopener">打開 lab 資料夾 →</a>
+          </div>
+        </div>
+      </div>
+    );
+  })}
+</Base>
+<script>
+  import { store } from '../scripts/store';
+  const boxes = Array.from(document.querySelectorAll<HTMLInputElement>('.lab-check'));
+  function render() {
+    const got = new Set(store.get<string[]>('labs', []));
+    boxes.forEach((b) => { b.checked = got.has(b.value); });
+    document.getElementById('lab-done')!.textContent = String(boxes.filter((b) => b.checked).length);
+  }
+  boxes.forEach((b) => b.addEventListener('change', () => {
+    const got = new Set(store.get<string[]>('labs', []));
+    if (b.checked) got.add(b.value); else got.delete(b.value);
+    store.set('labs', [...got]);
+    render();
+  }));
+  render();
+</script>

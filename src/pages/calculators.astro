@@ -1,0 +1,125 @@
+---
+import Base from '../layouts/Base.astro';
+import Callout from '../components/Callout.astro';
+import Figure from '../components/Figure.astro';
+import { MODELS, GPUS } from '../lib/calc';
+import { u } from '../lib/url';
+---
+<Base title="VRAM 與成本計算器" navKey="calc" crumbs={[{ label: 'VRAM 與成本計算器' }]} toc={[{ id: 'vram', label: 'VRAM 計算器' }, { id: 'cost', label: '成本計算器' }]}>
+  <h1>VRAM 與成本計算器</h1>
+  <p class="lead">部署前先估算：模型放不放得下、KV cache 能放多少 token、在 SLO 內每百萬 token 多少錢。公式見 <a href={u('chapters/a-gpu-fundamentals/')}>Chapter A</a> 與 <a href={u('chapters/e-autoscaling-cost/')}>Chapter E</a>。</p>
+
+  <h2 id="vram">VRAM 計算器</h2>
+  <form class="calc" id="vram-form">
+    <label>模型
+      <select name="model">{MODELS.map((m) => <option value={m.id} selected={m.id === 'qwen2.5-7b'}>{m.label}</option>)}</select>
+    </label>
+    <label>GPU
+      <select name="gpu">{GPUS.map((g) => <option value={g.id}>{g.label}</option>)}</select>
+    </label>
+    <label>Weights 精度
+      <select name="wprec"><option value="bf16" selected>BF16 / FP16（2 bytes）</option><option value="fp8">FP8 / INT8（1 byte）</option><option value="int4">INT4（0.5 byte）</option><option value="fp32">FP32（4 bytes）</option></select>
+    </label>
+    <label>KV cache 精度
+      <select name="kvprec"><option value="bf16" selected>BF16 / FP16（2 bytes）</option><option value="fp8">FP8（1 byte）</option></select>
+    </label>
+    <label>max_model_len（token）<input name="len" type="number" min="256" step="256" value="8192" /></label>
+    <label>預期並發（滿長度序列數）<input name="conc" type="number" min="1" value="8" /></label>
+    <label>gpu_memory_utilization<input name="util" type="number" min="0.5" max="0.98" step="0.01" value="0.9" /></label>
+    <label>Runtime overhead（GiB / GPU）<input name="ovh" type="number" min="0" step="0.5" value="1.5" /></label>
+    <label>Tensor parallel（GPU 數）<select name="tp"><option>1</option><option>2</option><option>4</option><option>8</option></select></label>
+  </form>
+  <div class="calc-out" aria-live="polite">
+    <p id="vram-verdict" class="callout"></p>
+    <dl class="kv" id="vram-kv"></dl>
+  </div>
+  <Figure id="T1" title="每張 GPU 的記憶體分配" takeaway="Weights 先佔掉固定空間，剩下的才是 KV cache；KV cache 決定能同時服務多少 token。" summary="長條圖顯示單張 GPU 的記憶體：weights、runtime overhead、可用 KV cache，以及 gpu_memory_utilization 保留下來不給 vLLM 的部分。數值依上方輸入即時計算。" units="GiB（每張 GPU）">
+    <svg id="vram-bar" viewBox="0 0 600 70" role="img" aria-label="記憶體分配長條圖"></svg>
+    <div class="bar-legend">
+      <span><i style="background:var(--d-storage)"></i>Weights</span>
+      <span><i style="background:var(--text-3)"></i>Overhead</span>
+      <span><i style="background:var(--d-state)"></i>KV cache</span>
+      <span><i style="background:var(--surface-2);border:1px solid var(--outline)"></i>保留（1 − utilization）</span>
+    </div>
+  </Figure>
+  <Callout kind="simple">
+    Overhead 依模型、batch 設定、CUDA graph 而變，這裡用單一數字粗估。實際可用的 KV cache 以 vLLM 啟動 log 為準。架構數字取自各模型 Hugging Face 上的 config.json；GPU 容量是 nvidia-smi 回報的約略值。
+  </Callout>
+
+  <h2 id="cost">成本計算器</h2>
+  <p>輸入你自己 benchmark 量到、<strong>符合延遲 SLO</strong> 的吞吐量，以及當下查到的價格。本站不提供價格資料。</p>
+  <form class="calc" id="cost-form">
+    <label>每台每小時價格（USD）<input name="price" type="number" min="0" step="0.01" placeholder="查 AWS 價格頁" /></label>
+    <label>Instance 數量<input name="n" type="number" min="1" value="1" /></label>
+    <label>符合 SLO 的總吞吐量（output tokens/s）<input name="tps" type="number" min="0" step="1" placeholder="來自 Lab 07/08" /></label>
+    <label>負載比例（0–1，閒置時間會攤到 token 上）<input name="busy" type="number" min="0.01" max="1" step="0.05" value="1" /></label>
+  </form>
+  <div class="calc-out" aria-live="polite"><p id="cost-out" class="callout sim">輸入價格與吞吐量後顯示結果。</p></div>
+  <p class="small muted">這是 GPU-only 估算。端到端成本還要加上 EKS control plane、system 節點、儲存、網路、監控與 warm capacity，報告時分開標示。</p>
+</Base>
+
+<script>
+  import { MODELS, GPUS, BYTES, vram, costPerMillion } from '../lib/calc';
+  const f = document.getElementById('vram-form') as HTMLFormElement;
+  const num = (form: HTMLFormElement, n: string) => Number((form.elements.namedItem(n) as HTMLInputElement).value);
+  const val = (form: HTMLFormElement, n: string) => (form.elements.namedItem(n) as HTMLInputElement).value;
+  const g1 = (x: number) => x.toLocaleString('en-US', { maximumFractionDigits: 1 });
+
+  function renderVram() {
+    const m = MODELS.find((x) => x.id === val(f, 'model'))!;
+    const gpu = GPUS.find((x) => x.id === val(f, 'gpu'))!;
+    const tp = num(f, 'tp');
+    const r = vram({ ...m, weightBytes: BYTES[val(f, 'wprec')], kvBytes: BYTES[val(f, 'kvprec')], maxModelLen: num(f, 'len'), concurrency: num(f, 'conc'), vramMiB: gpu.vramMiB, util: num(f, 'util'), overheadGiB: num(f, 'ovh'), tp });
+    const v = document.getElementById('vram-verdict')!;
+    v.className = `callout ${r.fits ? 'ok' : r.loads ? 'warn' : 'bad'}`;
+    v.textContent = !r.loads ? `放不下：每張 GPU 的 weights（${g1(r.weightsPerGpuGiB)} GiB）加 overhead 已超過可用的 ${g1(r.budgetPerGpuGiB)} GiB。試試量化、TP 或更大的 GPU。`
+      : r.fits ? `放得下：KV cache 可放約 ${r.maxTokens.toLocaleString()} 個 token，足夠 ${num(f, 'conc')} 條 ${num(f, 'len').toLocaleString()} token 的序列（最多約 ${r.maxConcurrentAtLen} 條）。`
+      : `能載入，但 KV cache 不夠：需要 ${g1(r.kvNeedGiB)} GiB，只有 ${g1(r.kvAvailGiB)} GiB。降低 max_model_len 或並發，或用 TP / 更大的 GPU。`;
+    const rows: [string, string][] = [
+      ['Weights（總計）', `${g1(r.weightsGiB)} GiB${tp > 1 ? `，每張 GPU ${g1(r.weightsPerGpuGiB)} GiB` : ''}`],
+      ['每個 token 的 KV cache', `${(r.kvPerTokenBytes / 1024).toLocaleString('en-US', { maximumFractionDigits: 1 })} KiB（2 × ${m.layers} 層 × ${m.kvHeads} KV heads × ${m.headDim} × ${BYTES[val(f, 'kvprec')]} bytes）`],
+      ['需要的 KV cache', `${g1(r.kvNeedGiB)} GiB（${num(f, 'len').toLocaleString()} × ${num(f, 'conc')} tokens）`],
+      ['可用的 KV cache', `${g1(r.kvAvailGiB)} GiB（約 ${r.maxTokens.toLocaleString()} tokens）`],
+      ['來源', `${m.source} config.json`],
+    ];
+    const kv = document.getElementById('vram-kv')!;
+    kv.innerHTML = '';
+    for (const [k, x] of rows) { const dt = document.createElement('dt'); dt.textContent = k; const dd = document.createElement('dd'); dd.textContent = x; kv.append(dt, dd); }
+
+    // per-GPU stacked bar
+    const total = gpu.vramMiB / 1024;
+    const W = 600, x0 = 0, h = 34;
+    const seg = [
+      { v: Math.min(r.weightsPerGpuGiB, total), fill: 'var(--d-storage)', label: 'weights' },
+      { v: r.loads ? num(f, 'ovh') : 0, fill: 'var(--text-3)', label: 'overhead' },
+      { v: r.kvAvailGiB / tp, fill: 'var(--d-state)', label: 'KV' },
+    ];
+    let x = x0;
+    const svg = document.getElementById('vram-bar')!;
+    const parts = [`<rect x="0" y="4" width="${W}" height="${h}" rx="6" fill="var(--surface-2)" stroke="var(--outline)"/>`];
+    for (const s of seg) {
+      const w = Math.max(0, Math.min(W - (x - x0), (s.v / total) * W));
+      if (w > 0) parts.push(`<rect x="${x}" y="4" width="${w}" height="${h}" fill="${s.fill}"/>`);
+      if (w > 46) parts.push(`<text x="${x + w / 2}" y="26" text-anchor="middle" class="tw">${g1(s.v)}</text>`);
+      x += w;
+    }
+    parts.push(`<text x="0" y="60" class="t2">0</text><text x="${W}" y="60" text-anchor="end" class="t2">${g1(total)} GiB</text>`);
+    svg.innerHTML = parts.join('');
+  }
+  f.addEventListener('input', renderVram);
+  f.addEventListener('submit', (e) => e.preventDefault());
+  renderVram();
+
+  const cf = document.getElementById('cost-form') as HTMLFormElement;
+  function renderCost() {
+    const out = document.getElementById('cost-out')!;
+    const price = num(cf, 'price'), tps = num(cf, 'tps');
+    if (!price || !tps) { out.className = 'callout sim'; out.textContent = '輸入價格與吞吐量後顯示結果。'; return; }
+    const r = costPerMillion({ pricePerHour: price, instances: num(cf, 'n'), tokensPerSec: tps, busyFraction: num(cf, 'busy') });
+    out.className = 'callout';
+    out.textContent = `每百萬 output token 約 $${r.costPerMillion.toFixed(3)}（每小時 $${r.costPerHour.toFixed(2)}，每小時 ${Math.round(r.tokensPerHour).toLocaleString()} tokens）。`;
+  }
+  cf.addEventListener('input', renderCost);
+  cf.addEventListener('submit', (e) => e.preventDefault());
+  renderCost();
+</script>

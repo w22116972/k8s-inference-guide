@@ -1,0 +1,82 @@
+---
+import Base from '../layouts/Base.astro';
+import Callout from '../components/Callout.astro';
+import Objectives from '../components/Objectives.astro';
+import { LABS, labUrl } from '../data/labs';
+import { BONUS, type Objective } from '../data/chapters';
+import { u } from '../lib/url';
+
+const weeks = [
+  { n: 1, focus: 'GPU 堆疊 + GPU Operator + Karpenter', read: ['a-gpu-fundamentals', 'b-k8s-gpu'], evidence: '一個能跑的 GPU Pod，以及一份排查筆記' },
+  { n: 2, focus: 'vLLM + 兩個模型 + 指標', read: ['c-llm-serving', 'f-observability'], evidence: 'Streaming endpoint 與 dashboard' },
+  { n: 3, focus: 'Benchmark + 調校 + 成本', read: ['d-performance'], evidence: 'Baseline 與調校後的比較，含延遲與成本' },
+  { n: 4, focus: '自動擴縮 + 故障復原', read: ['e-autoscaling-cost', 'g-iac-delivery'], evidence: '擴縮時間線、3 份 RCA、面試用的架構講解' },
+];
+const matrix = [
+  ['多模型 LLM serving', '兩個可各自部署的模型 endpoint，含 routing、資源隔離與版本化的 Helm values', 'C'],
+  ['自動擴縮 vs GPU 成本與延遲 SLA', '負載測試、以佇列為訊號的擴縮、SLO 與成本比較', 'E'],
+  ['正式環境 K8s 與 NVIDIA GPU 節點', '既有的 K8s 經驗 + 授權的 GPU lab；節點佈建與復原的證據', 'B'],
+  ['GPU 節點生命週期與 driver', 'Driver/runtime 相容性檢查、GPU 資源回報、佈建與 drain runbook', 'B'],
+  ['Terraform / Terragrunt（AWS / GCP）', '可重用的 AWS 模組、Terragrunt 環境設定；GCP 概念對照', 'G'],
+  ['Helm 與多環境', '可重用的模型 chart 與 dev/staging values', 'G'],
+  ['Prometheus / Grafana', 'GPU 與推論 dashboard', 'F'],
+  ['GPU 使用率、KV cache、TTFT/ITL、每 token 成本', '量測過的指標與可重現的 benchmark', 'D'],
+  ['SLA 違反與 OOM 告警', '告警規則與受控故障測試', 'F'],
+  ['多 GPU 推論', 'TP=1 vs TP=2 實驗與拓撲討論', 'C'],
+];
+const dod: Objective[] = [
+  { id: 'dod-1', p: 'P0', text: '可重現的 GPU 節點佈建與 GPU Operator 驗證。' },
+  { id: 'dod-2', p: 'P0', text: '兩個各自部署的模型。' },
+  { id: 'dod-3', p: 'P0', text: '含 TTFT/ITL、吞吐量、KV cache 與 GPU 使用率的 benchmark。' },
+  { id: 'dod-4', p: 'P0', text: '至少一個量測過的調校取捨與每 token 成本分析。' },
+  { id: 'dod-5', p: 'P0', text: '以指標驅動的 Pod 與節點擴縮展示。' },
+  { id: 'dod-6', p: 'P0', text: 'Dashboard 與告警的證據。' },
+  { id: 'dod-7', p: 'P0', text: 'Terraform / Terragrunt / Helm 的多環境設定。' },
+  { id: 'dod-8', p: 'P1', text: 'TP=1 vs TP=2 的實測比較（完整範圍）。' },
+  { id: 'dod-9', p: 'P1', text: '六個受控故障案例與 runbook（完整範圍）。' },
+  { id: 'dod-10', p: 'P0', text: 'README 說明架構、結果、限制與精確的重現步驟。' },
+];
+const chTitle: Record<string, string> = { 'a-gpu-fundamentals': 'A', 'b-k8s-gpu': 'B', 'c-llm-serving': 'C', 'd-performance': 'D', 'e-autoscaling-cost': 'E', 'f-observability': 'F', 'g-iac-delivery': 'G' };
+---
+<Base title="4 週衝刺計畫" navKey="roadmap" crumbs={[{ label: '4 週衝刺計畫' }]}
+  toc={[{ id: 'priorities', label: '優先順序' }, { id: 'weeks', label: '每週計畫' }, { id: 'matrix', label: 'JD 對照' }, { id: 'dod', label: 'Definition of done' }, { id: 'bonus', label: 'P2 加分項' }]}>
+  <h1>4 週衝刺計畫</h1>
+  <p class="lead">假設每週 6–8 小時、總共約 24–32 小時。這是規劃目標，不保證精通；環境設定失敗與 GPU 供應都可能讓時間拉長。</p>
+
+  <h2 id="priorities">優先順序</h2>
+  <ul>
+    <li><span class="chip p0">P0</span> 面試前的最低要求：能直接實作或展示。</li>
+    <li><span class="chip p1">P1</span> 要能說明架構、取捨與排查；實作可以之後再做。</li>
+    <li><span class="chip p2">P2</span> 加分項：P0 完成後再做。</li>
+  </ul>
+  <p>重用已有的 AWS、EKS、Karpenter、Terraform、GitOps、Prometheus、Grafana 知識，不重複通用教學。只在授權的開發 / staging 叢集或個人 lab 實作；GPU Operator 會安裝 cluster-scoped 資源與特權節點元件，未經核准不要改動正式叢集。</p>
+
+  <h2 id="weeks">每週計畫</h2>
+  {weeks.map((w) => (
+    <div class="card">
+      <h3>第 {w.n} 週：{w.focus}</h3>
+      <dl class="kv">
+        <dt>閱讀</dt><dd>{w.read.map((s, i) => <>{i > 0 && '、'}<a href={u(`chapters/${s}/`)}>Chapter {chTitle[s]}</a></>)}</dd>
+        <dt>Lab</dt><dd>{LABS.filter((l) => l.week === w.n).map((l, i) => <>{i > 0 && '、'}<a href={labUrl(l)} rel="noopener">{l.id} {l.title}</a></>)}</dd>
+        <dt>最低證據</dt><dd>{w.evidence}</dd>
+      </dl>
+    </div>
+  ))}
+  <Callout kind="info" label="時間還有剩">
+    多 GPU 的 TP 測試（Lab 12）、Terragrunt 精修、補滿六個故障案例與 P2 加分項。多 GPU 與 Terragrunt 如果延後，仍然是和職缺相關的缺口，不要宣稱已完成。
+  </Callout>
+
+  <h2 id="matrix">職缺需求對照</h2>
+  <p>以 Senior ML Infrastructure / Platform Engineer 類職缺的常見需求為例，每一項要產出的證據：</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>職缺需求</th><th>要產出的證據</th><th>章節</th></tr></thead>
+    <tbody>{matrix.map(([req, ev, ch]) => <tr><td>{req}</td><td>{ev}</td><td><a href={u(`chapters/${Object.keys(chTitle).find((k) => chTitle[k] === ch)}/`)}>{ch}</a></td></tr>)}</tbody>
+  </table></div>
+
+  <h2 id="dod">Definition of done</h2>
+  <Objectives items={dod} />
+
+  <h2 id="bonus">P2 加分項</h2>
+  <Objectives items={BONUS} />
+  <p class="small muted">除非特定面試需要，延後：CUDA C++ kernel、分散式訓練、完整的 transformer 數學、RAG、LangChain、Kubeflow、DeepSpeed/FSDP 與大型 RDMA lab。</p>
+</Base>

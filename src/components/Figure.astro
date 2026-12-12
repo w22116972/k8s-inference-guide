@@ -1,0 +1,27 @@
+---
+// Every visualization (VISUALIZATION.md §4): id, title, one-sentence takeaway, text alternative, expand.
+interface Props {
+  id: string; title: string; takeaway: string; summary: string;
+  illustrative?: boolean; units?: string; wide?: boolean;
+}
+const { id, title, takeaway, summary, illustrative = false, units, wide = false } = Astro.props;
+const hid = `viz-${id.toLowerCase()}`;
+---
+<figure class="viz" id={hid} aria-labelledby={`${hid}-t`}>
+  <div class="viz-head">
+    <h3 id={`${hid}-t`}><span class="viz-id">{id}</span>{title}</h3>
+    <div>
+      {illustrative && <span class="badge-sim" title="示意或模擬資料，非實測">模擬資料 / schematic</span>}
+      <button class="btn small viz-expand no-print" type="button" aria-pressed="false">放大</button>
+    </div>
+  </div>
+  {units && <p class="small muted" style="margin:4px 0 0">單位：{units}</p>}
+  {wide && <p class="scroll-hint no-print" aria-hidden="true">← 圖表可左右捲動，或按「放大」 →</p>}
+  <div class="viz-body" tabindex="0" role="region" aria-label={`${id} 圖表區`}>
+    <slot />
+  </div>
+  <figcaption>
+    <p class="takeaway">重點：{takeaway}</p>
+    <details class="text-alt"><summary>文字說明（screen reader / 列印用）</summary><p>{summary}</p></details>
+  </figcaption>
+</figure>

@@ -1,0 +1,10 @@
+---
+import { labUrl, type Lab } from '../data/labs';
+interface Props { lab: Lab }
+const { lab } = Astro.props;
+---
+<a class="card" href={labUrl(lab)} rel="noopener">
+  <span class="small muted">Lab {lab.id} · {lab.hardware}</span>
+  <h3 style="margin:.2em 0 .3em">{lab.title}</h3>
+  <p class="small" style="margin:0">{lab.deliverable}</p>
+</a>

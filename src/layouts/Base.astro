@@ -1,0 +1,103 @@
+---
+import '../styles/tokens.css';
+import '../styles/global.css';
+import { NAV, NAV_FLAT, neighbors } from '../data/nav';
+import { u } from '../lib/url';
+
+interface Props {
+  title: string;
+  description?: string;
+  navKey: string;
+  crumbs?: { label: string; href?: string }[];
+  toc?: { id: string; label: string }[];
+}
+const { title, description = 'AI Infra Guide — GPU on Kubernetes、vLLM serving、推論效能、擴縮與成本的學習網站', navKey, crumbs = [], toc = [] } = Astro.props;
+const { prev, next } = neighbors(navKey);
+const current = NAV_FLAT.find((n) => n.key === navKey);
+---
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{title} · AI Infra Guide</title>
+  <meta name="description" content={description} />
+  <link rel="icon" type="image/svg+xml" href={u('favicon.svg')} />
+  <meta name="color-scheme" content="light dark" />
+  <script is:inline>
+    try { const t = localStorage.getItem('aig:theme'); if (t === 'dark' || t === 'light') document.documentElement.dataset.theme = t; } catch (e) {}
+  </script>
+</head>
+<body data-base={u()} data-key={navKey} data-title={current?.title ?? title}>
+  <a class="skip" href="#main">跳到主要內容</a>
+  <header class="header">
+    <button class="icon-btn menu-btn" id="menu-btn" aria-label="開啟導覽選單" aria-controls="rail" aria-expanded="false">
+      <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    </button>
+    <a class="brand" href={u()}>
+      <svg width="28" height="28" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="var(--primary)"/><rect x="8" y="8" width="16" height="16" rx="2" fill="none" stroke="var(--primary-ink)" stroke-width="2.2"/><rect x="12.5" y="12.5" width="7" height="7" rx="1" fill="var(--primary-ink)"/><path d="M12 4v4M20 4v4M12 24v4M20 24v4M4 12h4M4 20h4M24 12h4M24 20h4" stroke="var(--primary-ink)" stroke-width="2" stroke-linecap="round"/></svg>
+      <span>AI Infra Guide<span class="long"> · GPU 推論基礎設施</span></span>
+    </a>
+    <div class="search" role="search">
+      <label for="search-input" class="sr-only">搜尋章節、指標、排查情境（中英文）</label>
+      <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" stroke="currentColor" stroke-width="2" fill="none"/><path d="M15.5 15.5 21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      <input id="search-input" type="search" placeholder="搜尋：KV cache、TTFT、Karpenter、冷啟動…" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="search-results" aria-autocomplete="list" />
+      <ul id="search-results" class="search-results" role="listbox" hidden></ul>
+    </div>
+    <button class="icon-btn" id="theme-btn" aria-label="切換深色/淺色主題" title="切換主題">
+      <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z" fill="currentColor"/></svg>
+    </button>
+  </header>
+  <div class="scrim" id="scrim"></div>
+  <div class="shell">
+    <nav class="rail" id="rail" aria-label="主要導覽">
+      <div class="rail-progress"><span id="rail-progress-text">學習進度</span><div class="progress" aria-hidden="true"><span id="rail-progress-bar"></span></div></div>
+      {NAV.map((g) => (
+        <>
+          <h2>{g.label}</h2>
+          <ul>
+            {g.items.map((it) => (
+              <li><a href={u(it.href)} data-key={it.key} aria-current={it.key === navKey ? 'page' : undefined}>{it.title}<span class="done-mark" aria-hidden="true">✓</span><span class="sr-only done-sr"></span></a></li>
+            ))}
+          </ul>
+        </>
+      ))}
+    </nav>
+    <div>
+      <div class={`content-wrap ${toc.length ? '' : 'no-toc'}`}>
+        <main id="main" tabindex="-1">
+          {crumbs.length > 0 && (
+            <nav class="breadcrumbs" aria-label="Breadcrumb">
+              <ol>
+                <li><a href={u()}>Home</a></li>
+                {crumbs.map((c, i) => (<li>{c.href && i < crumbs.length - 1 ? <a href={u(c.href)}>{c.label}</a> : <span aria-current="page">{c.label}</span>}</li>))}
+              </ol>
+            </nav>
+          )}
+          <slot />
+          <div class="page-actions no-print">
+            <button class="btn" id="mark-done" aria-pressed="false" data-key={navKey}>標記本頁為已完成</button>
+            <a class="btn small" href="#main">回到頂端</a>
+          </div>
+          <nav class="pager" aria-label="上一頁 / 下一頁">
+            {prev && <a class="prev" href={u(prev.href)}><span class="dir">← 上一頁</span>{prev.title}</a>}
+            {next && <a class="next" href={u(next.href)}><span class="dir">下一頁 →</span>{next.title}</a>}
+          </nav>
+        </main>
+        {toc.length > 0 && (
+          <aside class="toc" aria-label="本頁目錄">
+            <h2>本頁內容</h2>
+            <ul>{toc.map((t) => <li><a href={`#${t.id}`}>{t.label}</a></li>)}</ul>
+          </aside>
+        )}
+      </div>
+      <footer class="footer">
+        <p>原創教學內容與圖表。終端輸出與數字除非註明來源，皆為 <strong>模擬資料 / illustrative data</strong>，不是實測 benchmark。指令與指標名稱依 vLLM、GPU Operator、Karpenter 版本而異，請以實際安裝版本為準；版本整理於 2026-12。實作程式碼在 <a href="https://github.com/w22116972/ai-infra-lab" rel="noopener">ai-infra-lab</a>，參考資料見 <a href={u('references/')}>References</a>。</p>
+      </footer>
+    </div>
+  </div>
+  <script>
+    import '../scripts/site.ts';
+  </script>
+</body>
+</html>

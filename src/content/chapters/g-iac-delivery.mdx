@@ -1,0 +1,166 @@
+---
+title: IaC 與交付
+description: 把 AWS 資源、叢集平台元件與模型部署分成三層，各用最適合的工具：Terraform/Terragrunt 管雲端，Helm 描述元件，Argo CD 依 Git 部署與 rollback。
+---
+import Callout from '../../components/Callout.astro';
+import Mermaid from '../../components/Mermaid.astro';
+import QA from '../../components/QA.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## 三層邊界
+
+<Mermaid id="G1" title="誰管什麼" takeaway="Terraform 只管到「叢集與 Argo CD 存在」為止；叢集內的一切由 Argo CD 依 Git 同步，所以模型升級不需要跑 Terraform。"
+summary="Terragrunt 依環境呼叫 Terraform 模組，建立 VPC、EKS、Karpenter 所需的 IAM 與 SQS，以及 Argo CD；Argo CD 從 Git 讀取平台層的 Application（Karpenter NodePool、GPU Operator、kube-prometheus-stack、KEDA）與模型層的 Application（每個模型一個 Helm release）；平台層由平台團隊維護，模型層可以由模型負責人透過 PR 更新。"
+code={`flowchart TB
+  TG["Terragrunt<br/>dev / staging"]:::control
+  TF["Terraform 模組<br/>VPC、EKS、IAM、SQS"]:::control
+  AWS[(AWS)]:::external
+  ARGO[Argo CD]:::control
+  GIT[(Git repo)]:::storage
+  PLAT["平台層<br/>NodePool、GPU Operator<br/>監控、KEDA"]:::node
+  MOD["模型層<br/>每個模型一個 release"]:::node
+  TG --> TF --> AWS
+  TF -->|bootstrap| ARGO
+  ARGO -.watch.-> GIT
+  ARGO --> PLAT
+  ARGO --> MOD`} />
+
+| 層 | 工具 | 變更頻率 | 誰改 |
+|---|---|---|---|
+| 雲端資源：VPC、EKS、IAM、Karpenter 的 SQS 與 EventBridge | Terraform + Terragrunt | 低 | 平台團隊 |
+| 平台元件：Karpenter、NodePool、GPU Operator、監控、KEDA | Helm chart，由 Argo CD 部署 | 中 | 平台團隊 |
+| 模型：每個模型的 image、revision、引擎參數、擴縮設定 | 自己的 Helm chart + values，由 Argo CD 部署 | 高 | 模型負責人 |
+
+<Callout kind="warn" label="不要用 Terraform 部署模型">
+用 Terraform 的 helm provider 部署每個模型，代表每次升級模型都要跑 `terraform apply`，state 裡混著雲端資源和應用程式，rollback 也很麻煩。Terraform 只負責 bootstrap Argo CD，之後交給 GitOps。
+</Callout>
+
+## Terraform 模組設計
+
+Lab 的 `infra/modules/eks-gpu-platform` 包裝了社群模組 `terraform-aws-modules/eks`（含 Karpenter 子模組）與 `terraform-aws-modules/vpc`，只暴露這個平台真正會變的輸入：
+
+```hcl
+module "platform" {
+  source = "../../infra/modules/eks-gpu-platform"
+
+  name               = "ai-infra-dev"
+  region             = "us-west-2"
+  kubernetes_version = "1.36"
+  vpc_cidr           = "10.40.0.0/16"
+  azs                = ["us-west-2a", "us-west-2b", "us-west-2c"]
+  single_nat_gateway = true          # dev 省錢；staging 每個 AZ 一個
+  system_node_instance_types = ["m7i.large"]
+  gitops_path        = "gitops/dev"   # Argo CD root Application 指向這裡
+  tags = { project = "ai-infra-lab", env = "dev" }
+}
+```
+
+設計原則：
+
+- **不要重寫社群模組已經做好的事**：EKS、IAM role、Karpenter 的 SQS 與 EventBridge 規則都由社群模組建立，自己的模組只負責組合與預設值。
+- **輸出給下一層用的值**：叢集名稱、endpoint、Karpenter node role 名稱、interruption queue 名稱。這些值會進到 Argo CD 的 Helm values。
+- **System node group 很小**：只跑 Karpenter、CoreDNS、Argo CD 等系統元件；GPU 節點全部交給 Karpenter。
+- **版本鎖定**：模組用 `version = "21.30.2"` 鎖定，provider 用 `~>` 限制大版本，`.terraform.lock.hcl` 進 Git。
+
+## Terragrunt：多環境
+
+```text
+environments/
+  root.hcl                 # remote state、provider 產生、共用 inputs
+  dev/
+    env.hcl                # env = "dev"、region、CIDR、節點大小
+    platform/terragrunt.hcl
+  staging/
+    env.hcl
+    platform/terragrunt.hcl
+```
+
+```hcl
+# environments/dev/platform/terragrunt.hcl
+include "root" {
+  path = find_in_parent_folders("root.hcl")
+}
+
+locals {
+  env = read_terragrunt_config(find_in_parent_folders("env.hcl")).locals
+}
+
+terraform {
+  source = "${get_repo_root()}/infra/modules/eks-gpu-platform"
+}
+
+inputs = {
+  name               = "ai-infra-${local.env.env}"
+  azs                = local.env.azs
+  vpc_cidr           = local.env.vpc_cidr
+  single_nat_gateway = local.env.single_nat_gateway   # dev: true，staging: false
+  system_node_count  = local.env.system_node_count
+  gitops_path        = "gitops/${local.env.env}"
+}
+```
+
+- **Remote state**：`root.hcl` 用 `remote_state` 設定 S3 backend，key 依目錄自動產生（`path_relative_to_include()`），每個環境、每個元件各一份 state。Terraform 1.10 起 S3 backend 支援 `use_lockfile`，不再需要 DynamoDB 鎖。
+- **相依**：元件拆得更細時（例如 network 與 cluster 分開），用 `dependency` 區塊讀取上游的 outputs，並在 plan 時用 `mock_outputs`。
+- **DRY 的界線**：環境差異只放在 `env.hcl` 和 inputs；如果兩個環境需要不同的模組結構，那是設計問題，不是 Terragrunt 能解決的。
+
+## Helm：一個 chart，多組 values
+
+`charts/vllm-model` 是一個通用的模型 chart。values 分三層，後面的覆蓋前面的：
+
+1. **chart 預設值**（`values.yaml`）：probes、安全設定、資源預設、ServiceMonitor 開關。
+2. **環境 values**（`environments/dev/values/vllm-common.yaml`）：Prometheus 位址、節點選擇、副本數上限、是否用 Spot。
+3. **模型 values**（`environments/dev/values/models/qwen2-5-7b.yaml`）：模型名稱與 revision、image tag、引擎參數、GPU 數、擴縮門檻。
+
+```bash
+# 本機驗證（CI 也跑同樣的指令）
+helm lint charts/vllm-model -f environments/dev/values/vllm-common.yaml -f environments/dev/values/models/qwen2-5-7b.yaml
+helm template qwen2-5-7b charts/vllm-model -f ... | kubeconform -strict -summary
+```
+
+## GitOps：Argo CD 部署與 rollback
+
+- **App of apps**：一個 root Application 指向 `gitops/<env>/`，裡面每個檔案是一個 Application（平台元件各一個、每個模型一個）。
+- **Sync waves**：平台元件用 `argocd.argoproj.io/sync-wave` 排順序：Karpenter NodePool 與 GPU Operator 先、監控與 KEDA 次之、模型最後（模型的 ServiceMonitor 與 ScaledObject 需要 CRD 已存在）。
+- **版本鎖定**：外部 chart 用固定的 `targetRevision`（例如 GPU Operator `v26.7.3`），不用 `*` 或 `latest`。
+- **驗證**：PR 時 CI 跑 `helm template` + `kubeconform`；合併後 Argo CD 同步，健康檢查等 readiness 通過才算成功。
+- **Rollback**：`git revert` 造成問題的 commit，Argo CD 自動同步回去。Argo CD UI 的 rollback 只是暫時的，Git 仍然是事實來源，所以最後一定要在 Git 修正。
+
+<Callout kind="info" label="模型升級的流程">
+改 values 中的 `model.revision` 或 `image.tag` → PR 中 CI 驗證 → 先合併到 dev，跑 Lab 07 的 benchmark 比對延遲與吞吐量 → 再把同樣的改動帶到 staging。每一步都有 Git 紀錄，rollback 就是 revert。
+</Callout>
+
+## 對照 GCP GKE
+
+這節是 P1。概念相同，名稱和預設值不同：
+
+| AWS EKS | GCP GKE | 差異 |
+|---|---|---|
+| Karpenter NodePool | GKE node pool + cluster autoscaler，或 node auto-provisioning；Autopilot 依 Pod 需求配置 | GKE 的 GPU driver 可由 GKE 自動安裝（node pool 設定） |
+| EKS GPU AMI | GKE GPU node image + driver 安裝設定 | GKE 也提供 NVIDIA device plugin 的 managed 版本 |
+| IRSA / EKS Pod Identity | Workload Identity Federation for GKE | 都是把 Kubernetes ServiceAccount 對應到雲端身分 |
+| EC2 Spot | Spot VMs | GCP Spot 中斷通知約 30 秒，更短 |
+| EFA | GPUDirect-TCPX / TCPXO（A3 機型） | 多節點 GPU 網路 |
+| Service quota（vCPU） | GPU quota（以 GPU 數計，依 region） | 兩邊都要提早申請 |
+| S3 模型快取 | GCS（可用 GCS FUSE 掛載） | |
+
+## 面試問答
+
+<QA q="Where do you draw the line between Terraform and GitOps?" weak="全部都用 Terraform 管，比較一致。">
+Terraform owns cloud resources that change rarely: the VPC, EKS, IAM, the Karpenter interruption queue, and just enough bootstrap to install Argo CD. Everything inside the cluster — node pools, the GPU Operator, monitoring, KEDA and each model — is Helm in Git, synced by Argo CD. That keeps model upgrades out of terraform apply and Terraform state, gives every change a PR and a revert, and lets model owners ship without touching infrastructure.
+</QA>
+
+<QA q="How do you structure Helm values for several models and environments?" weak="每個模型複製一份 chart。">
+One generic chart for vLLM, with values layered in three levels: chart defaults for probes and security, environment values for things like Prometheus address, node selection and replica limits, and per-model values for the model name and revision, image tag, engine arguments, GPU count and scaling threshold. CI lints and renders every combination and validates it with kubeconform, so a typo in one model's values fails the PR, not the rollout.
+</QA>
+
+<QA q="How do you roll back a bad model release?" weak="在 Argo CD UI 按 rollback。">
+I revert the commit in Git that changed the model revision or image, and Argo CD syncs it back; the new pods only take traffic after readiness. The Argo CD UI rollback is fine as an emergency step, but Git stays the source of truth, so the revert has to land there or the next sync reapplies the bad version. Because every part of the version is pinned — image digest, Hugging Face revision, engine arguments and chart version — the rollback is exact.
+</QA>
+
+## 小測驗
+
+<Quiz id="ch-g" items={[
+  { q: '模型要從 revision A 升級到 B，在這個架構下應該改哪裡？', options: ['Terraform 模組並 apply', 'Git 中該模型的 Helm values，經 PR 合併後由 Argo CD 同步', '直接 kubectl edit deployment', '重建 EKS 叢集'], answer: 1, explain: '模型層由 GitOps 管理，變更經 PR 與 CI，rollback 就是 revert。' },
+  { q: 'Terragrunt 的 env.hcl 主要放什麼？', options: ['模組的完整程式碼', '環境之間不同的值，例如 region、CIDR、節點大小', 'Kubernetes manifest', 'Provider 的原始碼'], answer: 1, explain: '環境差異集中在 env.hcl，模組本身不分環境。' },
+  { q: '模型的 Application 為什麼要放在最後一個 sync wave？', options: ['因為模型最重要', '它需要的 CRD（ServiceMonitor、ScaledObject）和 GPU 節點設定要先存在', 'Argo CD 規定', '為了省錢'], answer: 1, explain: '先裝平台元件與 CRD，再部署依賴它們的模型。' },
+]} />

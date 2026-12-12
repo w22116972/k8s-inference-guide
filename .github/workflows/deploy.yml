@@ -1,0 +1,62 @@
+name: Build and deploy to GitHub Pages
+
+# Pull requests: type check, unit tests, build and link check, no deploy (same as linux-guide).
+# Pushes to main (or a manual run): the same checks, then publish dist/.
+# Requires Settings → Pages → Source: "GitHub Actions".
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["*.md", "LICENSE"]
+  pull_request:
+    paths-ignore: ["*.md", "LICENSE"]
+  workflow_dispatch:
+
+# Least privilege: the workflow token can only read; the deploy job alone gets Pages rights.
+permissions:
+  contents: read
+
+# PRs: a newer push cancels the older run. main: never cancel a deploy halfway.
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BASE_PATH: /${{ github.event.repository.name }}/
+      SITE_URL: https://${{ github.repository_owner }}.github.io
+    steps:
+      # Actions are pinned to full commit SHAs (tags can be moved); the comment names the release.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Type check
+        run: npm run check
+      - name: Unit tests, build and link check
+        run: npm test
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: dist
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

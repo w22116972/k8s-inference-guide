@@ -1,0 +1,11 @@
+---
+interface Props { code: string; priv?: boolean; perturb?: boolean; note?: string }
+const { code, priv = false, perturb = false, note } = Astro.props;
+---
+<div class="code-line">
+  <code>{code}</code>
+  {priv && <span class="flag" title="需要 root / capability">priv</span>}
+  {perturb && <span class="flag" title="可能影響 production 效能">perturbs</span>}
+  <button class="copy-btn" type="button" data-copy={code} aria-label={`複製:${code}`}>複製</button>
+</div>
+{note && <p class="small muted" style="margin:-2px 0 8px 12px">{note}</p>}

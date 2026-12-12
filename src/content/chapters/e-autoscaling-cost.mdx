@@ -1,0 +1,165 @@
+---
+title: 自動擴縮與成本
+description: 用 SLO 定義「夠快」，選對擴縮訊號，把 KEDA、HPA 與 Karpenter 串成一條鏈，量測冷啟動，最後算出在 SLO 內每百萬 token 的成本。
+---
+import Callout from '../../components/Callout.astro';
+import Mermaid from '../../components/Mermaid.astro';
+import Figure from '../../components/Figure.astro';
+import QA from '../../components/QA.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## SLI、SLO、SLA
+
+- **SLI**（indicator）：量測值，例如「p95 TTFT」。
+- **SLO**（objective）：內部目標，例如「在 workload W 下，5 分鐘視窗內 p95 TTFT 低於 1 秒、p95 ITL 低於 100 ms、錯誤率低於 0.5%」。
+- **SLA**（agreement）：對客戶的合約，違反有罰則，通常比 SLO 寬鬆。
+
+<Callout kind="info" label="SLO 一定要附 workload 假設">
+同一個服務，輸入 512 token 和 8K token 的 TTFT 差很多。SLO 要寫清楚輸入輸出長度的分布與流量形狀；上面的數字只是格式範例，實際目標要依產品需求訂。
+</Callout>
+
+## 選擇擴縮訊號
+
+| 訊號 | 優點 | 缺點 | 結論 |
+|---|---|---|---|
+| GPU utilization（DCGM） | 現成 | 只代表「有 kernel 在跑」，decode 時常年很高；加 replica 後平均值立刻下降，容易震盪 | 不適合當主要訊號 |
+| KV cache 使用率 | 直接反映記憶體壓力 | 受 prefix caching 和請求長度影響，不線性 | 適合當輔助訊號或告警 |
+| `num_requests_waiting` | 直接代表排隊，和 TTFT 高度相關 | 一出現就代表已經在排隊 | 適合當擴容觸發 |
+| `num_requests_running + waiting`（每個 replica） | 代表需求量，可以設定「每個 replica 處理 N 個並發」 | 需要從 benchmark 得出 N | **推薦的主要訊號** |
+| RPS | 簡單 | 請求長度差很多時不準 | 長度穩定時可用 |
+
+每個 replica 的目標並發 N 從 benchmark 來：找出 p95 TTFT 和 ITL 仍在 SLO 內的最大並發，再留一些餘裕。
+
+## KEDA → HPA → Karpenter：擴縮鏈
+
+<Mermaid id="E1" title="負載上升時的擴容鏈" takeaway="KEDA 只負責 Pod 數；Pod 因為沒有 GPU 而 Pending，才讓 Karpenter 建立節點。整條鏈的總時間就是冷啟動時間。"
+summary="Prometheus 從 vLLM 抓取 num_requests_running 與 waiting；KEDA 定期查詢 Prometheus，計算需要的 replica 數並更新它管理的 HPA；HPA 調整 Deployment 的 replicas；新 Pod 因為沒有空閒 GPU 而 Pending；Karpenter 看到 Pending Pod 後建立 GPU 節點；節點 ready、device plugin 註冊後，Pod 開始下載並載入模型，readiness 通過後 Service 才把流量送進來。"
+code={`sequenceDiagram
+  participant V as vLLM pods
+  participant P as Prometheus
+  participant K as KEDA / HPA
+  participant D as Deployment
+  participant KP as Karpenter
+  participant N as GPU node
+  P->>V: scrape /metrics（每 15s）
+  K->>P: 查詢 running + waiting
+  K->>D: replicas 2 → 3
+  D-->>KP: 新 Pod Pending（缺 GPU）
+  KP->>N: 建立 GPU instance
+  N-->>D: Ready + allocatable GPU
+  D->>V: image pull、模型載入
+  V-->>K: readiness 通過，開始接流量`} />
+
+```yaml
+# charts/vllm-model 的 ScaledObject（節錄）
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+spec:
+  scaleTargetRef: { name: qwen2-5-1-5b }
+  minReplicaCount: 1
+  maxReplicaCount: 3
+  pollingInterval: 15
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:   { stabilizationWindowSeconds: 0 }
+        scaleDown: { stabilizationWindowSeconds: 900 }   # 要比冷啟動時間長
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://kube-prometheus-stack-prometheus.monitoring:9090
+        query: sum(vllm:num_requests_running{model_name="qwen2-5-1-5b"}) + sum(vllm:num_requests_waiting{model_name="qwen2-5-1-5b"})
+        threshold: "12"            # 每個 replica 的目標並發，來自 benchmark
+```
+
+<Callout kind="warn" label="HPA 也可以">
+不想裝 KEDA 時，可以用 prometheus-adapter 把同樣的查詢變成 custom metric，再用一般 HPA。KEDA 的好處是設定集中在一個物件，並支援 scale to zero。
+</Callout>
+
+## 冷啟動分解
+
+<Figure id="E2" title="GPU 推論服務冷啟動的組成" takeaway="節點 Ready 之後還有一半以上的時間；最長的通常是 image pull 和模型下載，這兩段可以用快取縮短。" summary="一次冷啟動依序是：EC2 啟動並加入叢集、GPU 驗證與 device plugin 註冊、vLLM image pull、模型下載、模型載入與 CUDA graph 準備、readiness 通過。圖中的長度只是示意比例，實際時間要在 Lab 09 量測。" illustrative wide units="示意比例，非實測">
+  <svg viewBox="0 0 640 210" role="img" aria-label="冷啟動各階段的示意時間軸">
+    <g>
+      <rect class="f-ctl-soft s-ctl" x="10" y="20" width="90" height="34" rx="6" />
+      <text class="t" x="55" y="42" text-anchor="middle">節點啟動</text>
+      <rect class="f-gpu-soft s-gpu" x="100" y="20" width="70" height="34" rx="6" />
+      <text class="t" x="135" y="42" text-anchor="middle">GPU 驗證</text>
+      <rect class="f-sto-soft s-sto" x="170" y="20" width="190" height="34" rx="6" />
+      <text class="t" x="265" y="42" text-anchor="middle">image pull（數 GB）</text>
+      <rect class="f-sto-soft s-sto" x="360" y="20" width="130" height="34" rx="6" />
+      <text class="t" x="425" y="42" text-anchor="middle">模型下載</text>
+      <rect class="f-st-soft s-st" x="490" y="20" width="110" height="34" rx="6" />
+      <text class="t" x="545" y="42" text-anchor="middle">載入 + 暖機</text>
+      <path class="s-primary" d="M600 14v46" stroke-width="2" />
+      <text class="t2" x="604" y="74">Ready</text>
+    </g>
+    <path class="arrow" d="M170 84v-24" />
+    <text class="t2" x="10" y="100">節點 Ready、GPU 可分配（Karpenter 的工作到這裡結束）</text>
+    <text class="tb" x="10" y="134">縮短方式</text>
+    <text class="t2" x="10" y="156">image：較大的 root volume + 預先拉取、或用 EBS snapshot 帶入 image</text>
+    <text class="t2" x="10" y="176">模型：PVC / S3 快取、鎖定 revision；避免每次從 Hugging Face 下載</text>
+    <text class="t2" x="10" y="196">整條鏈：保留 warm replica（minReplicaCount ≥ 1）或 warm 節點</text>
+  </svg>
+</Figure>
+
+Lab 09 的 `scripts/cold-start-timeline.sh` 從 Kubernetes events 與 Pod 狀態抽出每一段的時間戳記。量出來的總時間決定兩件事：縮容的 stabilization window 要多長，以及要保留多少 warm capacity 才能在流量突增時守住 SLO。
+
+## 調整門檻與穩定時間
+
+- **擴容要快、縮容要慢**：scaleUp 的 stabilization 設 0；scaleDown 設得比冷啟動時間長（例如 15 分鐘），避免剛縮掉又要重開一個要等好幾分鐘的 replica。
+- **門檻來自 benchmark**：threshold 是「每個 replica 在 SLO 內能處理的並發」，不是猜的。
+- **min/max**：`minReplicaCount` 是 warm capacity 的下限；`maxReplicaCount` 同時受 NodePool 的 `limits.nvidia.com/gpu` 與預算限制。
+- **驗證**：用階梯式負載（例如並發 4 → 16 → 32 → 4）跑一次，畫出 replica 數、節點數、p95 TTFT 的時間線。Replica 只應該朝一個方向變化，不應該來回跳。
+
+## 成本：每百萬 output token
+
+```text
+每百萬 output token 成本 = 量測期間的基礎設施成本 ÷ 產生的 output token 數 × 1,000,000
+
+例（只是格式示範，價格請查當下的 AWS 價格）：
+  1 台 GPU instance，每小時 P 美元，量測 1 小時
+  1 小時內產生 T 個 output token
+  成本 = P ÷ T × 1,000,000
+```
+
+- **一定要在 SLO 內比較**：把並發開到很高可以讓每 token 成本很低，但延遲早就超過 SLO。正確的數字是「符合 SLO 的最大吞吐量」下的成本，也就是用 goodput 算。
+- **GPU-only 與端到端要分開**：只算 GPU instance 的是 GPU-only 估算；端到端還要加上閒置時間、warm capacity、EKS control plane、儲存、網路與監控，報告時分開標示。
+- **閒置成本**：流量不是全天滿載。實際每 token 成本 = 全天成本 ÷ 全天 token 數，通常比滿載 benchmark 算出來的高很多。
+
+[成本計算器](../../calculators/#cost) 可以代入自己的 benchmark 結果與價格試算。
+
+## Warm capacity、Spot 與 scale to zero
+
+這節是 P1。
+
+| 策略 | 好處 | 風險 | 適合 |
+|---|---|---|---|
+| 保留 warm replica | 流量突增時不用等冷啟動 | 閒置成本 | 延遲 SLO 嚴格的服務 |
+| Spot | 價格通常低很多 | 約 2 分鐘通知就被收回，GPU 容量池可能缺貨 | 額外容量、批次工作；On-demand 保底 |
+| Scale to zero | 沒流量時零成本 | 第一個請求要等完整冷啟動；需要 activator 或排隊機制先接住請求 | 開發環境、低流量內部服務 |
+| 預留容量（Savings Plans、Capacity Blocks） | 價格與容量都有保障 | 承諾期限 | 穩定的基礎負載 |
+
+容量規劃的基本式：尖峰需要的 replica 數 ≈ 尖峰並發 ÷ 每個 replica 在 SLO 內的並發，再加上一個 replica 的容錯，與冷啟動期間流量成長的緩衝。
+
+## 面試問答
+
+<QA q="Why not autoscale on GPU utilization?" weak="GPU utilization 最能代表 GPU 忙不忙，所以最適合。">
+GPU utilization from DCGM only says a kernel was running during the sample window. During decode it stays high even with a small batch, so it does not tell you whether you are close to the latency SLO. It also drops as soon as a replica is added, which makes the autoscaler oscillate. I scale on demand instead: running plus waiting requests per replica, with the per-replica target taken from a benchmark at the SLO, and I keep KV cache usage and GPU metrics for alerting.
+</QA>
+
+<QA q="Walk me through what happens when load doubles." weak="HPA 會自動加 Pod。">
+Prometheus scrapes the vLLM queue metrics, KEDA sees running plus waiting above the per-replica target and raises the HPA's desired replicas. The new pod is Pending because there is no free GPU, so Karpenter launches a GPU node. Then the node joins, the device plugin registers the GPU, the pod pulls the image, downloads and loads the model, and only after readiness does it receive traffic. That whole chain takes minutes, so I measure each stage, keep warm capacity for the expected burst, and set a long scale-down stabilization window.
+</QA>
+
+<QA q="How do you calculate cost per million tokens honestly?" weak="instance 每小時價格除以 benchmark 最高吞吐量。">
+I divide the infrastructure cost over the measurement window by the output tokens generated and multiply by a million, but only at a load that still meets the latency SLO — the goodput, not the peak throughput. I label it as GPU-only if it excludes the control plane, storage, networking and idle time, and I give the price source and date. For a real platform number I use daily cost over daily tokens, which includes idle and warm capacity.
+</QA>
+
+## 小測驗
+
+<Quiz id="ch-e" items={[
+  { q: '縮容的 stabilizationWindowSeconds 應該怎麼設？', options: ['越短越好，省錢', '比冷啟動時間長', '設為 0', '跟 scrape interval 一樣'], answer: 1, explain: '縮得太快、又要擴時，要再等一次完整的冷啟動。' },
+  { q: 'KEDA 把 replicas 從 2 調到 3，但叢集沒有空閒 GPU，接下來誰會動作？', options: ['KEDA 直接建立 EC2', '新 Pod Pending，Karpenter 依 NodePool 建立 GPU 節點', 'HPA 自動降回 2', 'Device plugin 建立節點'], answer: 1, explain: 'KEDA/HPA 只管 Pod 數；Pending Pod 觸發 Karpenter。' },
+  { q: '比較兩組設定的每 token 成本，前提是什麼？', options: ['用同一台機器', '相同 workload，且都符合延遲 SLO', '並發開到最大', '只看 GPU 使用率'], answer: 1, explain: '不符合 SLO 的吞吐量沒有意義，要用 goodput。' },
+]} />

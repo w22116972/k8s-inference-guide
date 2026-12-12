@@ -1,0 +1,13 @@
+---
+import type { Objective } from '../data/chapters';
+interface Props { items: Objective[] }
+const { items } = Astro.props;
+---
+<ul class="objectives">
+  {items.map((o) => (
+    <li data-oid={o.id}>
+      <input type="checkbox" class="obj-check" id={`obj-${o.id}`} value={o.id} />
+      <label for={`obj-${o.id}`}><span class={`chip ${o.p.toLowerCase()}`}>{o.p}</span> {o.text}</label>
+    </li>
+  ))}
+</ul>

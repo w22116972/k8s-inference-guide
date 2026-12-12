@@ -1,0 +1,68 @@
+---
+import Base from '../layouts/Base.astro';
+import Callout from '../components/Callout.astro';
+import { LAB_REPO } from '../data/labs';
+import { u } from '../lib/url';
+---
+<Base title="Benchmark 方法" navKey="benchmark" crumbs={[{ label: 'Benchmark 方法' }]}
+  toc={[{ id: 'fix', label: '固定的條件' }, { id: 'matrix', label: '量測範圍' }, { id: 'record', label: '要記錄什麼' }, { id: 'cost', label: '成本' }, { id: 'report', label: '報告格式' }]}>
+  <h1>Benchmark 方法</h1>
+  <p class="lead">Benchmark 的價值在於可以重現、可以比較。這頁是 Lab 07、08、10、12 共用的規則；腳本在 <a href={`${LAB_REPO}/tree/main/benchmarks`} rel="noopener">ai-infra-lab/benchmarks</a>。</p>
+
+  <h2 id="fix">固定的條件</h2>
+  <p>每次量測前寫下，並和結果放在一起：</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>項目</th><th>例子</th></tr></thead>
+    <tbody>
+      <tr><td>模型與 revision</td><td><code>Qwen/Qwen2.5-1.5B-Instruct@989aa79</code></td></tr>
+      <tr><td>GPU 型號與數量、instance type</td><td>1× L4（g6.xlarge），On-demand</td></tr>
+      <tr><td>軟體版本</td><td>vLLM image tag、driver 版本（<code>nvidia-smi</code>）、AMI 版本</td></tr>
+      <tr><td>引擎參數</td><td><code>max_model_len</code>、<code>max_num_seqs</code>、<code>gpu_memory_utilization</code>、TP</td></tr>
+      <tr><td>Workload</td><td>輸入 / 輸出長度分布、dataset、請求數</td></tr>
+      <tr><td>負載模型</td><td>固定並發（<code>--max-concurrency</code>）或固定速率（<code>--request-rate</code>），兩者不能混著比較</td></tr>
+      <tr><td>Warm-up 與量測時間</td><td>先跑 50 個請求暖機，再量測至少 3 分鐘或 400 個請求</td></tr>
+    </tbody>
+  </table></div>
+  <Callout kind="warn" label="On-demand 跑 benchmark">
+    Benchmark 期間被 Spot 中斷會讓結果失效。需要完整量測時用 On-demand；Spot 留給不怕中斷的實驗。
+  </Callout>
+
+  <h2 id="matrix">量測範圍</h2>
+  <ul>
+    <li><strong>並發</strong>：1、8、16、32（依模型容量調整）。</li>
+    <li><strong>Context 長度</strong>：輸入 512、2048、4096（不超過 <code>max_model_len</code>）。</li>
+    <li><strong>一次只改一個主要參數</strong>，不要跑全部組合。先固定 context 掃並發，找出 SLO 內的最大並發；再在那個並發下比較調校前後。</li>
+    <li>每個設定至少重複 3 次，報告中位數與範圍。</li>
+  </ul>
+
+  <h2 id="record">要記錄什麼</h2>
+  <ul>
+    <li>p50 / p95 TTFT、ITL、E2E latency。</li>
+    <li>總 output tokens/s 與 requests/s。</li>
+    <li>錯誤數與錯誤類型。</li>
+    <li>同一時間的 KV cache 使用率、preemption、running/waiting（從 Prometheus 匯出）。</li>
+    <li>同一時間的 GPU 指標：util、SM active、VRAM、功耗。</li>
+  </ul>
+
+  <h2 id="cost">成本</h2>
+  <pre class="formula">每百萬 output token 成本 = 量測期間的基礎設施成本 ÷ 產生的 output token 數 × 1,000,000</pre>
+  <ul>
+    <li>只在<strong>相同 workload 且符合延遲與錯誤率 SLO</strong> 的條件下比較成本。</li>
+    <li>端到端的平台成本要加上閒置時間與其他費用；只算 GPU instance 的數字標示為「GPU-only 估算」。</li>
+    <li>寫明價格來源與查詢日期。用 <a href={u('calculators/#cost')}>成本計算器</a> 試算。</li>
+  </ul>
+
+  <h2 id="report">報告格式</h2>
+  <p>每次比較產出一份 Markdown（<code>results/&lt;日期&gt;-&lt;實驗名稱&gt;.md</code>），包含：</p>
+  <ol>
+    <li>問題：要比較什麼、預期什麼。</li>
+    <li>固定條件（上表）與變數。</li>
+    <li>結果表：每個設定的中位數與範圍。</li>
+    <li>結論：差異是否大於重複間的波動；取捨是什麼。</li>
+    <li>限制：只測了哪些 workload、哪些沒測、可重複性如何。</li>
+    <li>原始資料：benchmark JSON 與 Prometheus 匯出的位置。</li>
+  </ol>
+  <Callout kind="info" label="沒跑就寫沒跑">
+    受限於預算或 quota 沒有完成的比較，在報告中寫「待實測」與原因，不要用推估的數字填表。
+  </Callout>
+</Base>
