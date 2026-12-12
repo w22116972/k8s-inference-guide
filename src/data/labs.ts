@@ -1,7 +1,7 @@
-// The twelve hands-on labs. Code, manifests and runbooks live in the ai-infra-lab repository;
+// The twelve hands-on labs. Code, manifests and runbooks live in the k8s-inference-lab repository;
 // this site explains the concepts and links to each lab's folder.
 
-export const LAB_REPO = 'https://github.com/w22116972/ai-infra-lab';
+export const LAB_REPO = 'https://github.com/w22116972/k8s-inference-lab';
 
 export interface Lab {
   id: string;

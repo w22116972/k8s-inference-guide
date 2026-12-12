@@ -9,8 +9,8 @@ import { u } from '../lib/url';
 const p0 = ALL_OBJECTIVES.filter((o) => o.p === 'P0').length;
 ---
 <Base title="Home" navKey="home">
-  <h1>AI Infrastructure Guide</h1>
-  <p class="lead">給已經熟悉 AWS、EKS、Terraform 與 Prometheus 的工程師：補上 GPU 節點、LLM serving、推論效能、擴縮與成本這幾塊，準備 ML Infrastructure / Platform Engineer 面試。</p>
+  <h1>K8s Inference Guide</h1>
+  <p class="lead">給已經熟悉 AWS、EKS、Terraform 與 Prometheus 的工程師：學會在 Kubernetes 上把 GPU 與 LLM 推論跑得快、跑得省、跑得穩：GPU 節點與排程、LLM serving、推論效能、擴縮與成本，準備 Inference Infrastructure / AI Platform Engineer 面試。Kubernetes 基礎請先看 <a href="https://anderwang.com/k8s-guide/" rel="noopener">k8s-guide</a>。</p>
 
   <div class="cols-2">
     <div class="card">
@@ -26,7 +26,7 @@ const p0 = ALL_OBJECTIVES.filter((o) => o.p === 'P0').length;
       <ol class="small" style="padding-left:1.2em;margin:0">
         <li>依 <a href={u('roadmap/')}>4 週衝刺計畫</a> 讀章節，先完成每章的 P0 目標。</li>
         <li>每章最後有面試問答（英文回答）與小測驗。</li>
-        <li>動手做 <a href={u('labs/')}>12 個 Lab</a>，程式碼在 <a href={LAB_REPO} rel="noopener">ai-infra-lab</a>。</li>
+        <li>動手做 <a href={u('labs/')}>12 個 Lab</a>，程式碼在 <a href={LAB_REPO} rel="noopener">k8s-inference-lab</a>。</li>
         <li>用 <a href={u('troubleshooting/')}>12 個排查情境</a> 練習「症狀 → 證據 → 原因」。</li>
       </ol>
     </div>
@@ -88,7 +88,7 @@ const p0 = ALL_OBJECTIVES.filter((o) => o.p === 'P0').length;
   document.getElementById('reset-all')?.addEventListener('click', () => {
     if (!confirm('清除所有學習進度（目標勾選、已完成頁面、Lab 勾選）？')) return;
     ['obj', 'done', 'last', 'labs'].forEach((k) => store.remove(k));
-    document.dispatchEvent(new CustomEvent('aig:reset'));
+    document.dispatchEvent(new CustomEvent('kig:reset'));
     render();
   });
   render();

@@ -81,7 +81,7 @@ function renderProgress() {
   const bar = document.getElementById('rail-progress-bar') as HTMLElement | null; if (bar) bar.style.width = `${(n / total) * 100}%`;
   const mark = document.getElementById('mark-done');
   if (mark) { const on = done.has(KEY); mark.setAttribute('aria-pressed', String(on)); mark.textContent = on ? '✓ 已完成(點擊取消)' : '標記本頁為已完成'; }
-  document.dispatchEvent(new CustomEvent('aig:progress', { detail: { done: [...done], total } }));
+  document.dispatchEvent(new CustomEvent('kig:progress', { detail: { done: [...done], total } }));
 }
 document.getElementById('mark-done')?.addEventListener('click', () => {
   const done = new Set(store.get<string[]>('done', []));
@@ -91,7 +91,7 @@ document.getElementById('mark-done')?.addEventListener('click', () => {
 });
 if (KEY && KEY !== 'home') store.set('last', { key: KEY, href: location.pathname, title: body.dataset.title || document.title });
 renderProgress();
-document.addEventListener('aig:reset', renderProgress);
+document.addEventListener('kig:reset', renderProgress);
 
 /* ---------- TOC highlight ---------- */
 const tocLinks = Array.from(document.querySelectorAll<HTMLAnchorElement>('.toc a'));
@@ -198,7 +198,7 @@ const objChecks = Array.from(document.querySelectorAll<HTMLInputElement>('.obj-c
 function renderObjectives() {
   const got = new Set(store.get<string[]>('obj', []));
   objChecks.forEach((c) => { c.checked = got.has(c.value); c.closest('li')?.classList.toggle('checked', c.checked); });
-  document.dispatchEvent(new CustomEvent('aig:objectives', { detail: { done: [...got] } }));
+  document.dispatchEvent(new CustomEvent('kig:objectives', { detail: { done: [...got] } }));
 }
 objChecks.forEach((c) => c.addEventListener('change', () => {
   const got = new Set(store.get<string[]>('obj', []));
@@ -207,7 +207,7 @@ objChecks.forEach((c) => c.addEventListener('change', () => {
   renderObjectives();
 }));
 renderObjectives();
-document.addEventListener('aig:reset', renderObjectives);
+document.addEventListener('kig:reset', renderObjectives);
 
 /* ---------- Mermaid (shared theme from site-design-guide, re-rendered on theme change) ---------- */
 const hosts = Array.from(document.querySelectorAll<HTMLElement>('.mermaid-host'));

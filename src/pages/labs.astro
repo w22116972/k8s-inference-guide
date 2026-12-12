@@ -7,7 +7,7 @@ import { u } from '../lib/url';
 ---
 <Base title="12 個 Lab" navKey="labs" crumbs={[{ label: '12 個 Lab' }]}>
   <h1>12 個 Lab，一個專案</h1>
-  <p class="lead">所有 lab 共用同一套平台：一個 EKS 叢集、Karpenter GPU NodePool、GPU Operator、兩個 vLLM 模型、Prometheus/Grafana、KEDA。程式碼、manifest、腳本與 runbook 在 <a href={LAB_REPO} rel="noopener">ai-infra-lab</a>。</p>
+  <p class="lead">所有 lab 共用同一套平台：一個 EKS 叢集、Karpenter GPU NodePool、GPU Operator、兩個 vLLM 模型、Prometheus/Grafana、KEDA。程式碼、manifest、腳本與 runbook 在 <a href={LAB_REPO} rel="noopener">k8s-inference-lab</a>。</p>
 
   <Callout kind="warn" label="成本">
     GPU instance 依小時計費。先在本機準備好 chart、腳本、模型設定與 dashboard，再開 GPU；做完立刻 <code>terragrunt destroy</code> 或把 NodePool 縮到 0。部署前確認 region 供應、GPU quota、當下價格、AMI 相容性與預算。本站不假設任何即時價格。

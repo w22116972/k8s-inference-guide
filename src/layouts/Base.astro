@@ -11,7 +11,7 @@ interface Props {
   crumbs?: { label: string; href?: string }[];
   toc?: { id: string; label: string }[];
 }
-const { title, description = 'AI Infra Guide — GPU on Kubernetes、vLLM serving、推論效能、擴縮與成本的學習網站', navKey, crumbs = [], toc = [] } = Astro.props;
+const { title, description = 'K8s Inference Guide — Kubernetes 上的 GPU / LLM 推論：GPU 排程、vLLM serving、推論效能、擴縮與成本的學習網站', navKey, crumbs = [], toc = [] } = Astro.props;
 const { prev, next } = neighbors(navKey);
 const current = NAV_FLAT.find((n) => n.key === navKey);
 ---
@@ -20,12 +20,12 @@ const current = NAV_FLAT.find((n) => n.key === navKey);
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>{title} · AI Infra Guide</title>
+  <title>{title} · K8s Inference Guide</title>
   <meta name="description" content={description} />
   <link rel="icon" type="image/svg+xml" href={u('favicon.svg')} />
   <meta name="color-scheme" content="light dark" />
   <script is:inline>
-    try { const t = localStorage.getItem('aig:theme'); if (t === 'dark' || t === 'light') document.documentElement.dataset.theme = t; } catch (e) {}
+    try { const t = localStorage.getItem('kig:theme'); if (t === 'dark' || t === 'light') document.documentElement.dataset.theme = t; } catch (e) {}
   </script>
 </head>
 <body data-base={u()} data-key={navKey} data-title={current?.title ?? title}>
@@ -36,7 +36,7 @@ const current = NAV_FLAT.find((n) => n.key === navKey);
     </button>
     <a class="brand" href={u()}>
       <svg width="28" height="28" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="var(--primary)"/><rect x="8" y="8" width="16" height="16" rx="2" fill="none" stroke="var(--primary-ink)" stroke-width="2.2"/><rect x="12.5" y="12.5" width="7" height="7" rx="1" fill="var(--primary-ink)"/><path d="M12 4v4M20 4v4M12 24v4M20 24v4M4 12h4M4 20h4M24 12h4M24 20h4" stroke="var(--primary-ink)" stroke-width="2" stroke-linecap="round"/></svg>
-      <span>AI Infra Guide<span class="long"> · GPU 推論基礎設施</span></span>
+      <span>K8s Inference Guide<span class="long"> · Kubernetes 上的 GPU / LLM 推論</span></span>
     </a>
     <div class="search" role="search">
       <label for="search-input" class="sr-only">搜尋章節、指標、排查情境（中英文）</label>
@@ -92,7 +92,7 @@ const current = NAV_FLAT.find((n) => n.key === navKey);
         )}
       </div>
       <footer class="footer">
-        <p>原創教學內容與圖表。終端輸出與數字除非註明來源，皆為 <strong>模擬資料 / illustrative data</strong>，不是實測 benchmark。指令與指標名稱依 vLLM、GPU Operator、Karpenter 版本而異，請以實際安裝版本為準；版本整理於 2026-12。實作程式碼在 <a href="https://github.com/w22116972/ai-infra-lab" rel="noopener">ai-infra-lab</a>，參考資料見 <a href={u('references/')}>References</a>。</p>
+        <p>原創教學內容與圖表。終端輸出與數字除非註明來源，皆為 <strong>模擬資料 / illustrative data</strong>，不是實測 benchmark。指令與指標名稱依 vLLM、GPU Operator、Karpenter 版本而異，請以實際安裝版本為準；版本整理於 2026-12。實作程式碼在 <a href="https://github.com/w22116972/k8s-inference-lab" rel="noopener">k8s-inference-lab</a>，參考資料見 <a href={u('references/')}>References</a>。</p>
       </footer>
     </div>
   </div>

@@ -37,13 +37,13 @@ kind: EC2NodeClass
 metadata:
   name: gpu
 spec:
-  role: KarpenterNode-ai-infra-dev            # Terraform 模組輸出 karpenter_node_role_name
+  role: KarpenterNode-k8s-inference-dev            # Terraform 模組輸出 karpenter_node_role_name
   amiSelectorTerms:
     - alias: al2023@v20261201                 # 鎖定版本；GPU instance 會自動用 NVIDIA 版 AMI
   subnetSelectorTerms:
-    - tags: { karpenter.sh/discovery: ai-infra-dev }
+    - tags: { karpenter.sh/discovery: k8s-inference-dev }
   securityGroupSelectorTerms:
-    - tags: { karpenter.sh/discovery: ai-infra-dev }
+    - tags: { karpenter.sh/discovery: k8s-inference-dev }
   blockDeviceMappings:
     - deviceName: /dev/xvda
       ebs: { volumeSize: 200Gi, volumeType: gp3 }   # vLLM image 與模型快取很大
@@ -94,7 +94,7 @@ GPU Operator 用一個 `ClusterPolicy` 管理所有 GPU 相關的 DaemonSet：
 | MIG manager | 設定 MIG 切割 | 不需要（L4 不支援 MIG） |
 
 ```yaml
-# GPU Operator values（節錄，完整版在 ai-infra-lab/platform/gpu-operator/values.yaml）
+# GPU Operator values（節錄，完整版在 k8s-inference-lab/platform/gpu-operator/values.yaml）
 driver:
   enabled: false        # AMI 已有 driver
 toolkit:
@@ -135,7 +135,7 @@ GPU 健康狀態變化（例如 XID 錯誤）時，device plugin 可以把該裝
 | 不讓 Karpenter 在服務中搬走 Pod | Pod annotation `karpenter.sh/do-not-disrupt: "true"`（會阻擋回收，需搭配 expireAfter 策略） |
 
 ```yaml
-# vLLM Pod spec 節錄（ai-infra-lab/charts/vllm-model）
+# vLLM Pod spec 節錄（k8s-inference-lab/charts/vllm-model）
 tolerations:
   - { key: nvidia.com/gpu, operator: Exists, effect: NoSchedule }
 affinity:

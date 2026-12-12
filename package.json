@@ -1,9 +1,9 @@
 {
-  "name": "ai-infra-guide",
+  "name": "k8s-inference-guide",
   "type": "module",
   "version": "1.0.0",
   "private": true,
-  "description": "AI Infrastructure learning website: GPU on Kubernetes, vLLM serving, inference performance, autoscaling and cost (static, Astro)",
+  "description": "Learning website for GPU / LLM inference on Kubernetes: vLLM serving, inference performance, autoscaling and cost (static, Astro)",
   "scripts": {
     "dev": "astro dev",
     "build": "astro build",

@@ -1,11 +1,11 @@
-# AGENTS.md — ai-infra-guide
+# AGENTS.md — k8s-inference-guide
 
 Instructions for AI coding agents (Claude Code, Codex, Cursor, …) working in this repository.
 
 ## Objective
 A static learning website, read mostly on phones, for engineers who already know AWS, EKS, Terraform, GitOps and Prometheus and are preparing for **ML Infrastructure / Platform Engineer** interviews: GPU nodes on Kubernetes, vLLM serving, inference performance, autoscaling and cost, observability, IaC. Explanations in Traditional Chinese (Taiwan); commands, metric names and interview answers in English.
 
-The hands-on code lives in the sibling repo **ai-infra-lab** (https://github.com/w22116972/ai-infra-lab). This site explains concepts and links to lab folders; it never contains lab code that could drift from the lab repo. When a page names a lab path (e.g. `charts/vllm-model`, `benchmarks/run-bench.sh`), that path must exist in ai-infra-lab.
+The hands-on code lives in the sibling repo **k8s-inference-lab** (https://github.com/w22116972/k8s-inference-lab). This site explains concepts and links to lab folders; it never contains lab code that could drift from the lab repo. When a page names a lab path (e.g. `charts/vllm-model`, `benchmarks/run-bench.sh`), that path must exist in k8s-inference-lab.
 
 The private source notes `ai-infrastructure-learning-objectives.md` (git-ignored, may exist locally) list the original objectives. Do not commit it and do not copy employer or job-requisition names into the site.
 
@@ -23,7 +23,7 @@ The private source notes `ai-infrastructure-learning-objectives.md` (git-ignored
 - `src/data/` — `chapters.ts` (chapter metadata + learning objectives with P0/P1/P2 and stable ids), `labs.ts` (12 labs → lab repo folders), `scenarios.ts` (12 troubleshooting scenarios), `glossary.ts`, `references.ts`, `nav.ts`.
 - `src/lib/calc.ts` — VRAM / KV cache / cost math for the calculators page; `md.ts` — inline Markdown for data strings; `url.ts` — `u()` builds base-path-safe internal URLs; `viz-theme.mjs` — copied from site-design-guide.
 - `src/components/` — `Figure` (every visualization), `Mermaid` (Figure + client-side Mermaid with the shared theme), `BatchingSteps` (step-through animation), `Objectives`, `Quiz`, `QA` (interview Q + English answer + weak answer), `Callout`, `Cmd`, `Terminal`, `LabCard`.
-- `src/scripts/site.ts` — theme, drawer, search, copy, page progress, objectives checklist, Mermaid render/re-render on theme change. localStorage prefix `aig:`.
+- `src/scripts/site.ts` — theme, drawer, search, copy, page progress, objectives checklist, Mermaid render/re-render on theme change. localStorage prefix `kig:`.
 - Pages: `index`, `roadmap`, `chapters/[slug]`, `labs`, `benchmark`, `calculators`, `troubleshooting/` + `[slug]`, `glossary`, `references`, `404`, `search-index.json`.
 
 ### Writing MDX
@@ -40,7 +40,7 @@ npm run build        # → dist/
 npm run check        # astro check (TypeScript)
 npm test             # vitest (calculator math) + build + link/anchor/figure checks
 npm run test:e2e     # system Chrome via playwright-core: 375/768/1280 × light/dark + interactions
-BASE_PATH=/ai-infra-guide/ npm run build   # GitHub Pages project-site build
+BASE_PATH=/k8s-inference-guide/ npm run build   # GitHub Pages project-site build
 ```
 
 ## Quality gates (run before declaring done)
@@ -57,7 +57,7 @@ BASE_PATH=/ai-infra-guide/ npm run build   # GitHub Pages project-site build
 
 ## CI / Deploy
 - 單一 workflow `.github/workflows/deploy.yml`：PR 只做驗證；push 到 `main`（或手動 `workflow_dispatch`）驗證後部署到 GitHub Pages。
-- Actions 以完整 commit SHA pin（註解標版本），與所有學習網站（interview-guide、k8s-guide、linux-guide、ai-infra-guide）使用同一組版本；升級時一起改。
+- Actions 以完整 commit SHA pin（註解標版本），與所有學習網站（interview-guide、k8s-guide、linux-guide、k8s-inference-guide）使用同一組版本；升級時一起改。
 - Node 版本在 `.nvmrc`（24）。根目錄的 `*.md` 與 `LICENSE` 變更不會觸發 CI。Deploy 時 `BASE_PATH=/<repo name>/`。
 
 ## Agent instruction files

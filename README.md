@@ -1,9 +1,9 @@
-# AI Infra Guide
+# K8s Inference Guide
 
-A static learning website for **AI infrastructure on Kubernetes**: GPU nodes with Karpenter and the NVIDIA GPU Operator, LLM serving with vLLM, inference performance, autoscaling and cost, observability, and IaC. Written in Traditional Chinese with English terms and interview answers, designed for reading on a phone.
+A static learning website for **GPU / LLM inference on Kubernetes**, the advanced follow-up to [k8s-guide](https://anderwang.com/k8s-guide/): GPU nodes with Karpenter and the NVIDIA GPU Operator, LLM serving with vLLM, inference performance, autoscaling and cost, observability, and IaC. Written in Traditional Chinese with English terms and interview answers, designed for reading on a phone.
 
-Live site: <https://anderwang.com/ai-infra-guide/>
-Hands-on code: [ai-infra-lab](https://github.com/w22116972/ai-infra-lab)
+Live site: <https://anderwang.com/k8s-inference-guide/>
+Hands-on code: [k8s-inference-lab](https://github.com/w22116972/k8s-inference-lab)
 
 ## Contents
 

@@ -242,7 +242,7 @@ details.text-alt summary, details summary { cursor: pointer; color: var(--link);
   h2 { break-after: avoid; }
 }
 
-/* ---------- AI Infra Guide additions ---------- */
+/* ---------- K8s Inference Guide additions ---------- */
 /* Callout variants from DESIGN.md: note / tip / caution / danger / simulated / simplified */
 .callout.sim { border-color: var(--text-2); background: var(--surface-2); }
 .callout.simple { border-color: var(--c-purple); background: var(--c-purple-soft); }

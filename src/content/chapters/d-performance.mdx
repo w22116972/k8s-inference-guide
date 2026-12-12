@@ -58,7 +58,7 @@ KV cache 的 block 數在啟動時就決定了（[Chapter A](../a-gpu-fundamenta
 ## 用 vllm bench serve 做 benchmark
 
 ```bash
-# 在叢集內的 benchmark Pod 執行（ai-infra-lab/benchmarks/run-bench.sh 會包裝這段）
+# 在叢集內的 benchmark Pod 執行（k8s-inference-lab/benchmarks/run-bench.sh 會包裝這段）
 vllm bench serve \
   --backend openai-chat --endpoint /v1/chat/completions \
   --base-url http://qwen2-5-1-5b:8000 --model qwen2-5-1-5b \

@@ -3,7 +3,7 @@ import { defineConfig } from 'astro/config';
 import mdx from '@astrojs/mdx';
 
 // BASE_PATH lets the static build live under a sub-path (GitHub Pages project site:
-// /ai-infra-guide/). Defaults to root for local dev.
+// /k8s-inference-guide/). Defaults to root for local dev.
 const base = process.env.BASE_PATH || '/';
 const site = process.env.SITE_URL || undefined;
 

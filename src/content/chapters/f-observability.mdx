@@ -78,7 +78,7 @@ sum(rate(vllm:time_to_first_token_seconds_bucket{le="1.0"}[5m]))
   / sum(rate(vllm:time_to_first_token_seconds_count[5m]))
 ```
 
-三個 dashboard（JSON 在 ai-infra-lab 的 `observability/dashboards/`）：
+三個 dashboard（JSON 在 k8s-inference-lab 的 `observability/dashboards/`）：
 
 - **GPU 基礎設施**：各 GPU 的 util、SM active、DRAM active、VRAM、溫度、功耗、XID；GPU 節點數與 allocatable。
 - **推論效能**：p50/p95 TTFT、ITL、E2E，running/waiting，KV cache 使用率，preemption，tokens/sec，錯誤率。
@@ -140,7 +140,7 @@ kubectl exec <pod> -- curl -s localhost:8000/metrics | grep -E "num_requests|kv_
 | 啟動探針太短 | startupProbe 只給 30 秒 | CrashLoopBackOff |
 | 節點中斷 | 對 GPU 節點 `kubectl drain` | Pod 重新排程、冷啟動、錯誤率短暫上升 |
 
-**RCA 格式**（ai-infra-lab 的 `runbooks/rca-template.md`）：影響（誰、多久、多少請求）→ 時間線 → 偵測方式（哪個告警，或為什麼沒有告警）→ 根本原因（附證據）→ 緩解 → 驗證 → 後續改善。
+**RCA 格式**（k8s-inference-lab 的 `runbooks/rca-template.md`）：影響（誰、多久、多少請求）→ 時間線 → 偵測方式（哪個告警，或為什麼沒有告警）→ 根本原因（附證據）→ 緩解 → 驗證 → 後續改善。
 
 ## 面試問答
 

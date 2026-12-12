@@ -1,5 +1,5 @@
 // Tiny namespaced localStorage wrapper (fails soft when storage is unavailable).
-const NS = 'aig:';
+const NS = 'kig:';
 export const store = {
   get<T>(key: string, fallback: T): T {
     try { const v = localStorage.getItem(NS + key); return v === null ? fallback : (JSON.parse(v) as T); } catch { return fallback; }

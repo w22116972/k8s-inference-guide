@@ -43,7 +43,7 @@ Lab 的 `infra/modules/eks-gpu-platform` 包裝了社群模組 `terraform-aws-mo
 module "platform" {
   source = "../../infra/modules/eks-gpu-platform"
 
-  name               = "ai-infra-dev"
+  name               = "k8s-inference-dev"
   region             = "us-west-2"
   kubernetes_version = "1.36"
   vpc_cidr           = "10.40.0.0/16"
@@ -51,7 +51,7 @@ module "platform" {
   single_nat_gateway = true          # dev 省錢；staging 每個 AZ 一個
   system_node_instance_types = ["m7i.large"]
   gitops_path        = "gitops/dev"   # Argo CD root Application 指向這裡
-  tags = { project = "ai-infra-lab", env = "dev" }
+  tags = { project = "k8s-inference-lab", env = "dev" }
 }
 ```
 
@@ -90,7 +90,7 @@ terraform {
 }
 
 inputs = {
-  name               = "ai-infra-${local.env.env}"
+  name               = "k8s-inference-${local.env.env}"
   azs                = local.env.azs
   vpc_cidr           = local.env.vpc_cidr
   single_nat_gateway = local.env.single_nat_gateway   # dev: true，staging: false
