@@ -1,4 +1,5 @@
 // Chapter metadata and learning objectives (P0 = interview minimum, P1 = understand, P2 = bonus).
+// x5/x6 keep their old ids (formerly bonus items) so saved progress still counts.
 // Objective ids are stable: they key the reader's checklist progress in localStorage.
 
 export type Priority = 'P0' | 'P1' | 'P2';
@@ -57,8 +58,8 @@ export const CHAPTERS: Chapter[] = [
   },
   {
     slug: 'd-performance', letter: 'D', title: 'Inference performance engineering', titleZh: '推論效能工程',
-    summary: 'Continuous batching、KV cache 容量與 preemption、vllm bench serve、參數調校與比較方法。',
-    labs: ['07', '08'],
+    summary: 'Continuous batching、KV cache 容量與 preemption、vllm bench serve、參數調校、speculative decoding 與 SGLang。',
+    labs: ['07', '08', '18'],
     objectives: [
       { id: 'd1', p: 'P0', text: '說明 continuous batching 與 static batching，以及延遲與吞吐量的取捨。' },
       { id: 'd2', p: 'P0', text: '說明 KV cache 容量、佔用率、prefix caching、preemption 與長 context 的影響。' },
@@ -67,6 +68,8 @@ export const CHAPTERS: Chapter[] = [
       { id: 'd5', p: 'P0', text: '在相同 workload、模型與硬體下比較 baseline 與至少一組調校設定；報告 TTFT、ITL、吞吐量與錯誤。' },
       { id: 'd6', p: 'P1', text: '比較量化模型與 baseline，註明準確度限制與模型差異。' },
       { id: 'd7', p: 'P1', text: 'Chunked prefill；運算、記憶體、通訊瓶頸；CPU tokenization 與排隊。' },
+      { id: 'x6', p: 'P1', text: 'Speculative decoding：draft model、n-gram、EAGLE-3、MTP；acceptance rate，以及並發升高時效益下降。' },
+      { id: 'x5', p: 'P2', text: 'SGLang 與 vLLM 對照：RadixAttention、記憶體參數差異、用同一個 workload 比較。' },
     ],
   },
   {
@@ -108,14 +111,47 @@ export const CHAPTERS: Chapter[] = [
       { id: 'g5', p: 'P1', text: '把 AWS EKS 概念對照到 GCP GKE：GPU node pool、身分與擴縮。' },
     ],
   },
+  {
+    slug: 'h-routing-disaggregation', letter: 'H', title: 'Inference routing and disaggregated serving', titleZh: '推論路由與分離式服務',
+    summary: '為什麼 round-robin 不適合 LLM、Gateway API Inference Extension 與 llm-d router、prefill/decode 分離與 KV 傳輸。',
+    labs: ['13', '14'],
+    objectives: [
+      { id: 'h1', p: 'P0', text: '說明 round-robin 為什麼不適合 LLM：請求成本差很多、prefix cache 命中、KV cache 佔用與排隊。' },
+      { id: 'h2', p: 'P0', text: 'Gateway API Inference Extension：InferencePool、endpoint picker（EPP）、HTTPRoute 指向 InferencePool、FailOpen 與 FailClose。' },
+      { id: 'h3', p: 'P0', text: 'llm-d router 的 prefix-cache affinity 與 load-aware scoring；用 prefix cache 命中率與 TTFT 驗證路由效果。' },
+      { id: 'h4', p: 'P0', text: 'Prefill/decode 分離：動機、KV cache 透過 NIXL 傳輸、何時有效、何時反而變慢。' },
+      { id: 'h5', p: 'P1', text: 'DisaggregatedSet / LeaderWorkerSet、prefill 與 decode 的比例與各自擴縮、放在同一個高速網路域。' },
+      { id: 'h6', p: 'P1', text: '和 NVIDIA Dynamo 對照：概念相同的部分、Dynamo 多出來的元件、什麼情境選哪個。' },
+    ],
+  },
+  {
+    slug: 'i-parallelism-quantization', letter: 'I', title: 'Parallelism, MoE and quantization', titleZh: '平行化、MoE 與量化',
+    summary: 'TP/PP/DP/EP 各切什麼、MoE 推論與 expert parallelism、FP8 與 INT4 量化、互連與 profiling 概念。',
+    labs: ['15', '16'],
+    objectives: [
+      { id: 'i1', p: 'P0', text: 'TP、PP、DP、EP 各自切分什麼、需要哪種通訊（all-reduce、point-to-point、all-to-all），以及何時用哪一種。' },
+      { id: 'i2', p: 'P0', text: 'MoE：總參數決定記憶體、啟用參數決定運算；expert parallelism 與 all-to-all；vLLM 的 EP = TP × DP。' },
+      { id: 'i3', p: 'P0', text: '量化：weight-only（AWQ/GPTQ INT4）與 W8A8（FP8）的差別；FP8 需要 compute capability ≥ 8.9；對 VRAM、decode 速度與品質的影響。' },
+      { id: 'i4', p: 'P0', text: '部署決策：放得下就一卡一 replica；放不下先量化，再 TP；跨節點才考慮 PP；MoE 再評估 EP。' },
+      { id: 'i5', p: 'P1', text: '互連與通訊：NVLink、PCIe、NCCL、EFA；從 nvidia-smi topo -m 判斷多 GPU 的效益。' },
+      { id: 'i6', p: 'P1', text: 'GPU profiling 概念：先用指標縮小範圍，再用 Nsight Systems 看時間軸、Nsight Compute 看單一 kernel。' },
+    ],
+  },
+  {
+    slug: 'j-gpu-scheduling', letter: 'J', title: 'Advanced GPU scheduling', titleZh: '進階 GPU 排程',
+    summary: 'DRA 取代 device plugin 的地方、Kueue 配額與排隊、gang 與拓撲感知排程，以及和 Karpenter 的分工。',
+    labs: ['17'],
+    objectives: [
+      { id: 'j1', p: 'P1', text: 'DRA：DeviceClass、ResourceClaim / ResourceClaimTemplate、ResourceSlice；和 device plugin 的差別；兩者不能管同一張 GPU。' },
+      { id: 'j2', p: 'P1', text: '用 CEL selector 依 GPU 屬性（型號、記憶體）分配；理解 Karpenter 依 ResourceClaim 開節點仍是 alpha。' },
+      { id: 'j3', p: 'P1', text: 'Kueue：ResourceFlavor、ClusterQueue、LocalQueue、cohort 借用；適合 batch GPU 工作，不適合線上服務的擴縮。' },
+      { id: 'j4', p: 'P1', text: 'Gang scheduling 與拓撲感知排程：多 Pod 一起啟動，放在同一節點或同一網路域。' },
+      { id: 'j5', p: 'P1', text: '說明 Kueue（何時可以開始）、kube-scheduler（放在哪個節點）、Karpenter（要不要開新節點）三者的分工。' },
+    ],
+  },
 ];
 
-export const BONUS: Objective[] = [
-  { id: 'x5', p: 'P2', text: 'SGLang 與 vLLM 對照：RadixAttention prefix cache、適用的工作負載。' },
-  { id: 'x6', p: 'P2', text: 'Speculative decoding：EAGLE-3、MTP、acceptance rate，以及在高併發時效益下降。' },
-];
-
-export const ALL_OBJECTIVES: Objective[] = [...CHAPTERS.flatMap((c) => c.objectives), ...BONUS];
+export const ALL_OBJECTIVES: Objective[] = CHAPTERS.flatMap((c) => c.objectives);
 
 export function chapterBySlug(slug: string) {
   return CHAPTERS.find((c) => c.slug === slug);

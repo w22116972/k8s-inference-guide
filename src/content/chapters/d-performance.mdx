@@ -97,6 +97,46 @@ vllm bench serve \
 3. **重複**：每個設定至少跑 3 次，報告中位數與範圍；差異小於重複間的波動時，結論是「沒有顯著差異」。
 4. **一起報告**：p50/p95 TTFT、ITL、throughput、錯誤數、KV cache 佔用與 GPU 指標。只報吞吐量變好、不報延遲變差，是常見的誤導。
 
+## Speculative decoding
+
+Decode 每一步只產生一個 token，而且每一步都要讀一次全部 weights。小 batch 時 GPU 運算大多閒著，時間花在讀記憶體上。**Speculative decoding** 利用這些閒置運算：
+
+1. 用便宜的方法一次猜出 k 個後續 token（draft）。
+2. 大模型用**一次** forward pass 同時驗證這 k 個 token，和 prefill 一樣是平行計算。
+3. 從第一個猜錯的位置之後全部丟掉，換成大模型自己的 token。結果和不用 speculative decoding 時的分布一致（lossless）。
+
+猜得越準（acceptance rate 越高），每一步平均產生的 token 越多，ITL 越短。產生 draft 的方法：
+
+| 方法 | Draft 從哪來 | 額外記憶體 | 適合 |
+|---|---|---|---|
+| Draft model | 同 tokenizer 的小模型（例如 Qwen2.5-0.5B 配 7B） | 小模型的 weights 與 KV cache | 通用 |
+| N-gram（prompt lookup） | 從 prompt 裡找相同的 n-gram 接下去 | 幾乎沒有 | 輸出會重複輸入的任務：摘要、改寫、程式修改 |
+| EAGLE / EAGLE-3 | 在大模型上訓練的輕量 draft head，讀大模型的 hidden states | 小 | 目前最常見的正式環境做法，需要對應模型的 head |
+| MTP | 模型本身訓練時就帶有多 token 預測的 head | 模型內建 | 原生支援 MTP 的模型（DeepSeek、部分 Qwen 等） |
+
+```bash
+# vLLM v0.35：用 --speculative-config 傳 JSON（舊的 --speculative-model 已棄用）
+vllm serve Qwen/Qwen2.5-7B-Instruct --speculative-config \
+  '{"method": "draft_model", "model": "Qwen/Qwen2.5-0.5B-Instruct", "num_speculative_tokens": 4}'
+vllm serve Qwen/Qwen2.5-7B-Instruct --speculative-config \
+  '{"method": "ngram", "num_speculative_tokens": 4, "prompt_lookup_min": 2, "prompt_lookup_max": 5}'
+# 觀察 acceptance：vllm:spec_decode_num_accepted_tokens_total / vllm:spec_decode_num_draft_tokens_total
+```
+
+<Callout kind="warn" label="並發升高時效益會消失">
+Speculative decoding 賺的是小 batch 時閒置的運算。並發高、batch 已經把 GPU 填滿時，驗證 draft 的額外計算會和其他請求搶資源，猜錯的 token 變成浪費，吞吐量甚至可能下降。所以一定要在多個並發下量（Lab 18 用 1、4、16、32），而不是只看單一請求的延遲。
+</Callout>
+
+## SGLang 與 vLLM
+
+SGLang 是另一個常見的開源推論引擎，和 vLLM 一樣提供 OpenAI 相容 API、continuous batching、paged KV cache、TP/DP/EP 與 speculative decoding。最常被提到的差異：
+
+- **RadixAttention**：用 radix tree 管理所有請求的 KV cache 前綴，自動重用任何共同前綴。多輪對話、agent、共用長 system prompt 的工作負載通常最能看出差別。
+- **記憶體參數不同**：vLLM 的 `--gpu-memory-utilization` 是整張卡可用的比例；SGLang 的 `--mem-fraction-static` 是 weights 加 KV pool 的比例。數字相近不代表 KV cache 一樣大，比較時要記錄兩邊啟動時回報的 KV cache 大小。
+- **指標名稱**：SGLang 的 Prometheus 指標以 `sglang:` 開頭（例如 `sglang:time_to_first_token_seconds`、`sglang:num_queue_reqs`），dashboard 與告警要另外對應。
+
+公開的 benchmark 結果互相矛盾，常常一個在 random prompt 上比較快、另一個在共用前綴上比較快。比較方法和調校一樣：同模型、同 revision、同 GPU、同 workload，至少包含一個 random 和一個共用前綴的 workload，各重複 3 次。Lab 18 用同一個 `vllm bench serve` client 測兩個引擎。
+
 ## 面試問答
 
 <QA q="Explain continuous batching and its trade-off." weak="把很多請求放在一起處理，所以比較快。">
@@ -111,10 +151,15 @@ I fix the model revision, the vLLM version, the GPU type and the workload — in
 With more sequences in flight, each decode step carries more work and long prompts compete with ongoing decodes for each step's token budget, so new requests wait longer for their prefill. The KV cache also fills sooner, so requests queue or get preempted. I would confirm with num_requests_waiting, KV cache usage and preemption counters, then either lower max_num_seqs, enable or tune chunked prefill, or add replicas.
 </QA>
 
+<QA q="When does speculative decoding help, and when does it hurt?" weak="一定會變快，所以全部打開。">
+It helps when decode is memory-bound and the GPU has spare compute, which is the low-concurrency case: a cheap drafter proposes several tokens and the target model verifies them in one forward pass, so each step can emit more than one token without changing the output distribution. The gain depends on the acceptance rate, so it varies by workload; n-gram drafting shines when the output repeats the prompt. At high concurrency the batch already saturates the GPU, verification competes with other requests and rejected tokens are wasted work, so throughput can drop. I measure ITL and throughput across concurrency levels and watch the acceptance rate.
+</QA>
+
 ## 小測驗
 
 <Quiz id="ch-d" items={[
   { q: '在 vllm bench serve 中，想畫出不同並發下的 throughput–latency 曲線，應該固定哪個參數？', options: ['--request-rate', '--max-concurrency', '--num-prompts', '--seed'], answer: 1, explain: '--max-concurrency 固定同時進行的請求數；--request-rate 是另一種負載模型。' },
   { q: 'Preemption 次數增加、KV cache 使用率接近 100%，最直接的緩解是？', options: ['調高 max_num_seqs', '降低 max_num_seqs 或限制並發', '換成 FP32', '關掉 streaming'], answer: 1, explain: 'Preemption 代表同時存在的 token 超過 KV cache 容量。' },
+  { q: 'Speculative decoding 的效益通常在什麼情況最大？', options: ['高並發、batch 很大', '低並發、decode 受頻寬限制', 'Prefill 很長時', 'GPU 記憶體不足時'], answer: 1, explain: '它利用小 batch 時閒置的運算；batch 填滿後效益下降。' },
   { q: 'E2E latency 約等於？', options: ['TTFT + ITL × (輸出 token 數 − 1)', 'TTFT × 輸出 token 數', 'ITL × 輸入 token 數', 'TTFT − ITL'], answer: 0, explain: '第一個 token 之後，每個 token 再花一個 ITL。' },
 ]} />

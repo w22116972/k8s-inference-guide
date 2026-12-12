@@ -65,7 +65,7 @@ for (const f of html) {
   if (dup.length) errors.push(`${rel}: duplicate ids ${[...new Set(dup)].join(', ')}`);
 }
 // Figure ids used on the site; a new figure must be added here (keeps ids unique and none silently dropped).
-const EXPECTED = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2', 'C3', 'D1', 'E1', 'E2', 'F1', 'G1', 'H1', 'T1', 'T2'];
+const EXPECTED = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2', 'C3', 'D1', 'E1', 'E2', 'F1', 'G1', 'H1', 'H2', 'I1', 'I2', 'J1', 'J2', 'O1', 'T1', 'T2'];
 const missing = EXPECTED.filter((v) => !vizSeen.has(v));
 const extra = [...vizSeen].filter((v) => !EXPECTED.includes(v));
 if (extra.length) errors.push(`unexpected figure ids (add to EXPECTED): ${extra.join(', ')}`);

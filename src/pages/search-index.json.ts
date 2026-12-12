@@ -30,6 +30,6 @@ export async function GET() {
   for (const s of SCENARIOS) docs.push({ t: `${String(s.n).padStart(2, '0')} ${s.title}`, h: `troubleshooting/${s.slug}/`, k: 'scenario', x: `${s.symptom} ${s.hypotheses.join(' ')} ${s.cause} ${s.checks.map((c) => c.cmd).join(' ')}` });
   for (const l of LABS) docs.push({ t: `Lab ${l.id} ${l.title}`, h: `labs/#lab-${l.id}`, k: 'lab', x: `${l.deliverable} ${l.evidence.join(' ')}` });
   for (const g of GLOSSARY) docs.push({ t: g.term, h: 'glossary/', k: 'term', x: `${g.zh} ${g.def}` });
-  for (const [t, h, x] of [['4 週衝刺計畫', 'roadmap/', 'roadmap schedule definition of done JD 職缺'], ['VRAM 與成本計算器', 'calculators/', 'VRAM KV cache cost per million tokens 成本 記憶體'], ['Benchmark 方法', 'benchmark/', 'vllm bench serve protocol 可重現'], ['References', 'references/', '參考資料 文件']]) docs.push({ t, h, k: 'page', x });
+  for (const [t, h, x] of [['6 週學習計畫', 'roadmap/', 'roadmap schedule definition of done JD 職缺'], ['VRAM 與成本計算器', 'calculators/', 'VRAM KV cache cost per million tokens 成本 記憶體'], ['Benchmark 方法', 'benchmark/', 'vllm bench serve protocol 可重現'], ['References', 'references/', '參考資料 文件']]) docs.push({ t, h, k: 'page', x });
   return new Response(JSON.stringify(docs), { headers: { 'Content-Type': 'application/json' } });
 }

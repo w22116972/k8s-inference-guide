@@ -1,0 +1,174 @@
+---
+title: 進階 GPU 排程
+description: Device plugin 只能數 GPU 的數量；DRA 讓 Pod 依屬性要求裝置。Kueue 決定 batch 工作什麼時候可以開始，再交給 scheduler 與 Karpenter。這一章說明三者的分工，以及 gang 與拓撲感知排程。
+---
+import Callout from '../../components/Callout.astro';
+import Mermaid from '../../components/Mermaid.astro';
+import QA from '../../components/QA.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## Device plugin 的限制
+
+[Chapter B](../b-k8s-gpu/) 的 device plugin 把 GPU 回報成 extended resource `nvidia.com/gpu`。它簡單可靠，但只能表達「要幾張」：
+
+- **只有整數**：不能要求「至少 40 GB 記憶體」或「某個型號」，只能靠 node label 和 affinity 間接選。
+- **不能描述共享**：time-slicing 是在 device plugin 設定裡把一張卡回報成多張，Pod 看不出自己拿到的是不是共享的。
+- **不能跨 Pod 協調**：兩個 Pod 想共用同一張卡，或一個 Pod 需要「同一個 NVLink 群組的兩張卡」，都沒有辦法表達。
+
+## DRA：用 claim 要求裝置
+
+**DRA（Dynamic Resource Allocation）**在 Kubernetes 1.34 成為 GA（`resource.k8s.io/v1`）。它把「裝置有什麼」和「Pod 要什麼」分開描述：
+
+| 物件 | 誰建立 | 內容 |
+|---|---|---|
+| **ResourceSlice** | 驅動程式（每個節點） | 節點上有哪些裝置，以及每個裝置的屬性（型號、記憶體、架構……） |
+| **DeviceClass** | 管理者（或驅動程式的 chart） | 一類裝置，例如 `gpu.nvidia.com`，可以加 CEL 條件 |
+| **ResourceClaimTemplate** | 使用者 | 「我要一個符合這些條件的裝置」的範本，Pod 建立時產生一個 ResourceClaim |
+| **ResourceClaim** | 使用者或範本 | 實際的請求；scheduler 分配後記錄拿到哪個裝置 |
+
+<Mermaid id="J1" title="DRA 怎麼分配一張 GPU" takeaway="驅動程式把裝置與屬性發佈成 ResourceSlice；scheduler 依 Pod 的 ResourceClaim 條件挑出裝置；kubelet 再請驅動程式把裝置準備給容器。"
+summary="NVIDIA DRA 驅動程式在每個節點發佈 ResourceSlice，列出 GPU 與屬性。使用者建立帶有 ResourceClaim 的 Pod，claim 參照 DeviceClass gpu.nvidia.com 並可加上 CEL 條件。kube-scheduler 讀取 ResourceSlice，找出符合條件的裝置與節點，把結果寫入 ResourceClaim 並綁定 Pod。節點上的 kubelet 呼叫驅動程式的 kubelet plugin，透過 CDI 把裝置注入容器。"
+code={`flowchart TB
+  DRV["NVIDIA DRA 驅動程式"]:::control
+  RS["ResourceSlice<br/>GPU 與屬性"]:::state
+  POD["Pod + ResourceClaim<br/>deviceClassName、CEL"]:::node
+  SCH["kube-scheduler"]:::control
+  RC["ResourceClaim<br/>分配結果"]:::state
+  KL["kubelet + driver plugin<br/>CDI 注入容器"]:::node
+  DRV --> RS
+  POD --> SCH
+  RS -.-> SCH
+  SCH --> RC
+  RC --> KL`} />
+
+```yaml
+# 依屬性要求一張 L4（k8s-inference-lab/scheduling/dra/resourceclaimtemplates.yaml）
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: one-l4
+spec:
+  spec:
+    devices:
+      requests:
+        - name: gpu
+          exactly:
+            deviceClassName: gpu.nvidia.com
+            count: 1
+            selectors:
+              - cel:
+                  expression: device.attributes["gpu.nvidia.com"].productName.lowerAscii().contains("l4")
+---
+# Pod 參照 claim；容器用 resources.claims，不再寫 nvidia.com/gpu
+spec:
+  resourceClaims:
+    - name: gpu
+      resourceClaimTemplateName: one-l4
+  containers:
+    - name: cuda
+      resources:
+        claims:
+          - name: gpu
+```
+
+屬性名稱由驅動程式決定。寫 CEL 之前先用 `kubectl get resourceslices -o yaml` 看實際的屬性，不要照抄。參照不存在的 DeviceClass 的 claim 永遠不會被分配，Pod 會一直 Pending。
+
+<Callout kind="warn" label="不能和 device plugin 管同一張卡">
+同一個節點上同時跑 NVIDIA DRA 驅動程式和 device plugin，同一張 GPU 可能被分給兩個 Pod。Lab 17 用一個獨立的 NodePool，並加上 node label `nvidia.com/gpu.deploy.device-plugin=false` 讓 GPU Operator 不在那些節點上啟動 device plugin。DRA 驅動程式的 chart 也要明確設定 `gpuResourcesEnabledOverride=true` 才會分配 GPU。
+</Callout>
+
+**和 Karpenter 一起用**：Karpenter 要知道待排程的 ResourceClaim 需要哪種 instance，才能開出合適的節點。Karpenter 1.15 在 AWS 上加入這個能力，但仍是 alpha，預設關閉（Helm 值 `settings.enableDRA`），而且只認得它內建資料的 instance type。EKS Auto Mode 從 Kubernetes 1.36 起內建 NVIDIA DRA 驅動程式。這些都還在快速變動，採用前對照當時的版本說明。
+
+**什麼時候值得換**：只是「一個 Pod 要一張整卡」時，device plugin 仍然夠用而且最成熟。需要依屬性選卡、MIG 或共享的明確描述、多個 Pod 共用裝置，或 GB200 這類多節點 NVLink（ComputeDomain）時，DRA 才有明顯好處。
+
+## Kueue：決定什麼時候可以開始
+
+Kubernetes 預設「Pod 建立了就盡量排上去」。對 batch GPU 工作（離線推論、評測、benchmark、訓練）這不夠：GPU 很貴，團隊之間要有配額，工作要能排隊，而不是一次全部 Pending、讓 Karpenter 開出一堆節點。
+
+**Kueue** 在 Pod 建立之前就介入：
+
+| 物件 | 範圍 | 內容 |
+|---|---|---|
+| **ResourceFlavor** | 叢集 | 一種資源的「口味」，例如「L4 節點」；可以把 node label 加到被放行的 Pod |
+| **ClusterQueue** | 叢集 | 每種 flavor 的配額（`nominalQuota`），排隊策略；同一個 cohort 的 ClusterQueue 可以互相借用閒置配額 |
+| **LocalQueue** | Namespace | 使用者送工作的入口，指向一個 ClusterQueue |
+| **Workload** | 自動產生 | Kueue 為每個 Job 建立的物件，記錄等待或已放行 |
+
+<Mermaid id="J2" title="Kueue、scheduler 與 Karpenter 的分工" takeaway="Job 先以 suspended 狀態進入 Kueue；配額允許才放行並建立 Pod，之後才輪到 kube-scheduler 與 Karpenter。被擋下的 Job 沒有 Pod，也就不會觸發開節點。"
+summary="使用者建立一個帶有 queue-name label 的 Job，Job 處於 suspended 狀態。Kueue 為它建立 Workload，檢查 ClusterQueue 的配額。配額足夠就放行：取消 suspend，Job controller 建立 Pod。kube-scheduler 嘗試把 Pod 放到現有節點；放不下時 Pod 變成 Pending，Karpenter 開新的 GPU 節點。配額不足的 Job 保持 suspended，沒有 Pod，Karpenter 也不會為它開節點。"
+code={`flowchart LR
+  JOB["Job（suspended）<br/>queue-name label"]:::external
+  KQ["Kueue<br/>ClusterQueue 配額"]:::control
+  WAIT["等待<br/>沒有 Pod"]:::state
+  PODS["放行：建立 Pod"]:::node
+  SCH["kube-scheduler"]:::control
+  KP["Karpenter：開 GPU 節點"]:::control
+  JOB --> KQ
+  KQ -->|配額不足| WAIT
+  KQ -->|配額足夠| PODS
+  PODS --> SCH
+  SCH -->|放不下| KP`} />
+
+```yaml
+# k8s-inference-lab/scheduling/kueue/queues.yaml（節錄，Kueue v0.21 的 v1beta2 API）
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: gpu-batch
+spec:
+  namespaceSelector: {}
+  resourceGroups:
+    - coveredResources: ["cpu", "memory", "nvidia.com/gpu"]
+      flavors:
+        - name: gpu-l4
+          resources:
+            - { name: cpu, nominalQuota: 16 }
+            - { name: memory, nominalQuota: 64Gi }
+            - { name: nvidia.com/gpu, nominalQuota: 2 }
+```
+
+Job 加上 label `kueue.x-k8s.io/queue-name: gpu-batch` 就會進入佇列。
+
+**線上服務不要放進 Kueue**：vLLM Deployment 要依即時流量擴縮（[Chapter E](../e-autoscaling-cost/) 的 KEDA），任何排隊都會直接變成使用者的延遲。Kueue 對 Deployment 也只能逐個 Pod 管理，不能把整個 Deployment 當成一個工作。比較好的做法是保留一部分 GPU 給線上服務，batch 工作用 Kueue 配額使用剩下的容量。
+
+## Gang 與拓撲感知排程
+
+多 Pod 的工作（例如跨節點的 TP+PP 推論、多節點評測）有兩個額外需求：
+
+- **Gang scheduling**：所有 Pod 要一起啟動。只有一部分 Pod 排上去時，它們會佔著 GPU 等其他 Pod，形成死結或浪費。Kueue 把一個 LeaderWorkerSet 群組、一個 JobSet 當成一個放行單位，配額夠整組才放行。
+- **拓撲感知**：多個 Pod 之間通訊越多，越需要放在同一個節點、同一個 rack 或同一個網路區塊。Kueue 的 Topology-Aware Scheduling（beta，預設啟用）用 `Topology` 物件定義層級（zone、block、rack、hostname），工作用 annotation 要求「必須在同一個 rack」或「盡量在同一個 block」。
+
+在 AWS 上，跨節點的低延遲網路還需要 EFA 和 placement group 等條件。單節點能放下的工作，最簡單的拓撲策略就是用一台多 GPU 的 instance（例如 Lab 12、14、16 的 g6.12xlarge）。
+
+## 誰負責什麼
+
+| 元件 | 回答的問題 | 輸入 |
+|---|---|---|
+| **KEDA / HPA** | 線上服務要幾個 replica？ | 佇列長度、running requests 等指標 |
+| **Kueue** | 這個 batch 工作現在可以開始嗎？ | 配額、優先權、cohort 借用 |
+| **kube-scheduler** | Pod 放在哪個現有節點？DRA claim 分配哪個裝置？ | 資源請求、affinity、taint、ResourceSlice |
+| **Karpenter** | 要不要開新節點、開哪種？ | Pending Pod 的需求、NodePool 限制 |
+
+面試時把這張表講清楚，比背每個工具的參數更有說服力。
+
+## 面試問答
+
+<QA q="What does DRA give you that the NVIDIA device plugin does not?" weak="DRA 是新版的 device plugin，比較快。">
+The device plugin only advertises a count, nvidia.com/gpu, so a pod can ask for a number of GPUs and nothing else. With DRA the driver publishes each device and its attributes in ResourceSlices, and a pod's ResourceClaim selects devices with a device class and CEL expressions, for example a specific model or minimum memory. The scheduler allocates the device and records it in the claim. That makes attribute-based selection, explicit sharing and multi-device requests possible. It went GA in Kubernetes 1.34, but the driver and the device plugin must not manage the same GPUs, and Karpenter's support for provisioning from claims is still alpha.
+</QA>
+
+<QA q="Where does Kueue fit next to the scheduler and Karpenter?" weak="Kueue 取代 kube-scheduler。">
+Kueue decides when a batch workload may start. Jobs are created suspended; Kueue checks the ClusterQueue quota and only then un-suspends them, so pods appear. After that, kube-scheduler places the pods and Karpenter adds nodes for any that stay pending. A job held by Kueue has no pods, so it never triggers node provisioning, which keeps GPU spend inside the quota. I keep online serving out of Kueue because it has to scale on live traffic without queueing.
+</QA>
+
+<QA q="Why does gang scheduling matter for multi-pod GPU jobs?" weak="讓 Pod 比較快啟動。">
+If only some pods of a multi-pod job get scheduled, they hold their GPUs while waiting for the rest, which wastes expensive capacity and can deadlock when two jobs each hold part of what they need. Gang scheduling admits the whole group or nothing. Kueue does this by treating a LeaderWorkerSet group or a JobSet as one admission unit, and its topology-aware scheduling can also require the group to land in one rack or network block.
+</QA>
+
+## 小測驗
+
+<Quiz id="ch-j" items={[
+  { q: 'DRA 中，誰發佈節點上有哪些 GPU 與屬性？', options: ['使用者建立的 ResourceClaim', '驅動程式建立的 ResourceSlice', 'Karpenter 的 NodePool', 'kube-proxy'], answer: 1, explain: 'ResourceSlice 由驅動程式在每個節點發佈。' },
+  { q: '被 Kueue 擋下（配額不足）的 Job 會怎樣？', options: ['Pod 一直 Pending，觸發 Karpenter 開節點', '保持 suspended，沒有 Pod', '被刪除', '直接排到 CPU 節點'], answer: 1, explain: '沒有 Pod，就不會觸發開節點，GPU 花費留在配額內。' },
+  { q: '同一個節點同時跑 NVIDIA DRA 驅動程式與 device plugin，風險是？', options: ['沒有影響', '同一張 GPU 可能被分給兩個 Pod', 'GPU 溫度上升', 'DCGM 指標消失'], answer: 1, explain: '兩者各自分配同一組裝置，可能靜默超賣。' },
+]} />

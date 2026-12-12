@@ -1,0 +1,167 @@
+---
+title: 平行化、MoE 與量化
+description: 模型放不下或跑不夠快時的三種工具：把模型切到多張 GPU（TP、PP、DP、EP）、MoE 模型的 expert parallelism，以及用量化減少每個參數的 bytes。最後是怎麼依模型和 GPU 做選擇。
+---
+import Callout from '../../components/Callout.astro';
+import Mermaid from '../../components/Mermaid.astro';
+import QA from '../../components/QA.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## 四種切法
+
+| 切法 | 切什麼 | 通訊 | 解決什麼 | 代價 |
+|---|---|---|---|---|
+| **TP**（tensor parallel） | 每一層的矩陣切給多張 GPU | 每層 all-reduce（每個 token 都要） | 單卡放不下；降低單一請求延遲 | 通訊頻繁，需要 NVLink 才划算；通常只在同一節點內 |
+| **PP**（pipeline parallel） | 依層數切成幾段，每段一組 GPU | 段與段之間傳 activation（point-to-point） | 跨節點才放得下的模型 | Pipeline bubble；單一請求延遲不會變短 |
+| **DP**（data parallel） | 整個模型複製多份 | 推論時幾乎沒有 | 吞吐量；就是多個 replica | 每份都要放得下整個模型 |
+| **EP**（expert parallel） | MoE 的 experts 分散到多張 GPU | 每個 MoE 層兩次 all-to-all（dispatch、combine） | MoE 模型放不下或要更高吞吐量 | All-to-all 對網路要求高；expert 負載不均 |
+
+[Chapter C](../c-llm-serving/) 已經講過 TP 與 DP 的基本差別；這一章補上 PP 與 EP，以及怎麼組合。
+
+**TP 的通訊量**：每一層做完都要把各 GPU 的部分結果加總（all-reduce），每產生一個 token 就要做「層數 × 2」次。L4 沒有 NVLink，GPU 之間走 PCIe，TP=2 常常沒有變快，Lab 12 就是在量這件事。
+
+**PP 的特性**：每段只和下一段溝通，資料量小、次數少，適合跨節點。但一個請求要依序經過每一段，單一請求延遲不會變短；同時有多個請求時，各段才能同時工作（像生產線）。
+
+## MoE 模型
+
+Mixture of Experts（MoE）把每層的 FFN 換成很多個「expert」，每個 token 只經過其中幾個。以 Lab 16 的 Qwen3-30B-A3B-Instruct-2507 為例（數字來自它的 `config.json` 與模型卡）：
+
+| 項目 | 數值 |
+|---|---|
+| 總參數 | 30.5B |
+| 每個 token 啟用的參數 | 約 3.3B |
+| 層數 | 48 |
+| 每層 experts | 128 個，每個 token 選 8 個 |
+| KV heads / head dim | 4 / 128 |
+
+兩個重點：
+
+- **記憶體看總參數**：所有 experts 都要放在 GPU 上，FP8 約 31 GB，一張 24 GB 的 L4 放不下。
+- **運算看啟用參數**：每個 token 只算約 3.3B 參數，所以 MoE 的運算量接近小模型。但 decode 時 batch 裡的不同 token 會選到不同 experts，batch 一大幾乎所有 experts 都會被讀到，頻寬需求又接近大模型。
+
+<Mermaid id="I1" title="Expert parallelism 的一個 MoE 層" takeaway="Router 為每個 token 選出 experts，all-to-all 把 token 送到持有那些 experts 的 GPU，算完再用一次 all-to-all 送回來。"
+summary="一批 token 進入 MoE 層。Gate（router）為每個 token 選出 8 個 experts。第一次 all-to-all（dispatch）把 token 送到持有對應 experts 的 GPU，例如 GPU 0 持有 experts 0 到 31，GPU 1 持有 32 到 63，依此類推。各 GPU 計算自己的 experts，第二次 all-to-all（combine）把結果送回原本的 GPU 並加權合併。"
+code={`flowchart LR
+  T["一批 token"]:::state
+  G["Gate：每個 token 選 8 個 experts"]:::control
+  A1["All-to-all（dispatch）"]:::network
+  E0["GPU 0：experts 0–31"]:::node
+  E1["GPU 1：experts 32–63"]:::node
+  E2["GPU 2、3：experts 64–127"]:::node
+  A2["All-to-all（combine）"]:::network
+  T --> G --> A1
+  A1 --> E0 & E1 & E2
+  E0 & E1 & E2 --> A2`} />
+
+在 vLLM 中打開 EP：
+
+```bash
+# TP=4，experts 也用 tensor parallel 切（每張卡持有每個 expert 的 1/4）
+vllm serve Qwen/Qwen3-30B-A3B-Instruct-2507-FP8 --tensor-parallel-size 4
+# TP=4 + EP：attention 仍是 TP，experts 整個分配到 4 張卡
+vllm serve Qwen/Qwen3-30B-A3B-Instruct-2507-FP8 --tensor-parallel-size 4 --enable-expert-parallel
+# DP=4 + EP：每張卡一份 attention，experts 分到 4 張卡（EP 大小 = TP × DP = 4）
+vllm serve Qwen/Qwen3-30B-A3B-Instruct-2507-FP8 --tensor-parallel-size 1 --data-parallel-size 4 --enable-expert-parallel
+```
+
+- vLLM 的 EP 大小自動等於 TP × DP。沒有加 `--enable-expert-parallel` 時，MoE 層用大小為 TP × DP 的 tensor parallel。
+- `--all2all-backend` 選擇 all-to-all 的實作（預設 `auto`；DeepEP 等高效能 backend 需要 NVLink 或 RDMA）。
+- Expert 負載不均時，有的 GPU 忙、有的閒。vLLM 的 EPLB（`--enable-eplb`）會複製熱門 experts 來平衡，屬於進階調校。
+- 參數名稱依 vLLM 版本而異，本章對照 v0.35；執行前用 `vllm serve --help` 確認。
+
+## 量化
+
+量化是減少每個參數的 bytes。常見的幾種：
+
+| 方法 | Weights | 計算 | 需要的硬體 | 重點 |
+|---|---|---|---|---|
+| BF16 / FP16 | 2 bytes | 16-bit | 所有資料中心 GPU | Baseline |
+| **FP8（W8A8）** | 1 byte | FP8 Tensor Core | compute capability ≥ 8.9（Ada、Hopper、Blackwell） | 可以在載入時線上量化（`--quantization fp8`）；較舊的 GPU 退回 weight-only（Marlin），只省記憶體 |
+| **INT4 weight-only（AWQ、GPTQ，W4A16）** | 0.5 byte（加上 scale） | 解量化後用 16-bit 算 | 大部分 GPU | 需要預先量化好的 checkpoint；decode 快，prefill 不一定 |
+| FP4（NVFP4、MXFP4） | 0.5 byte | FP4 Tensor Core | Blackwell | 新世代 GPU 才有硬體加速 |
+| KV cache FP8 | — | — | 依 kernel | `--kv-cache-dtype fp8`，KV cache 容量約加倍 |
+
+**對效能的影響**（[Chapter D](../d-performance/) 的瓶頸表）：
+
+- **Decode** 受記憶體頻寬限制，每步都要讀全部 weights。Weights 變一半，每步讀的 bytes 也變一半，小 batch 時 ITL 明顯改善。
+- **VRAM 空出來**給 KV cache，能同時服務更多序列。以 7B 模型在 L4 上為例：BF16 weights 約 15.2 GB，FP8 約 7.6 GB，多出來的約 7.6 GB 都可以給 KV cache（用 [計算器](../../calculators/) 算 token 數）。
+- **Prefill** 受運算限制。只有真的用低精度計算（FP8 W8A8）才會變快；weight-only INT4 要先解量化，prefill 可能沒變快甚至變慢。
+
+<Callout kind="warn" label="品質一定要驗">
+量化會改變輸出。FP8 通常影響很小，INT4 在數學、程式、長 context 任務上比較容易看出差異。上線前用自己的評測集比較；Lab 15 的 20 題抽查只是 sanity check，不能當成評測結果。AWQ 是另一份 checkpoint，和原本的 BF16 不是同一個模型檔，差異要分開看。
+</Callout>
+
+## 怎麼選
+
+<Mermaid id="I2" title="模型放不下或不夠快時的選擇順序" takeaway="先求一張卡放得下（必要時量化），用多個 replica 擴充吞吐量；真的放不下才用 TP，跨節點才用 PP，MoE 再考慮 EP。"
+summary="第一步：模型在 BF16 下能否放進一張 GPU，並留下足夠的 KV cache？可以就一張卡一個 replica，用 DP 增加吞吐量。不行就看量化後（FP8 或 INT4）能否放進一張卡，可以且品質可接受就量化。仍然放不下，就在同一節點內用 TP；一個節點也放不下才加上 PP 跨節點。如果是 MoE 模型，再比較 EP 與 TP。"
+code={`flowchart TD
+  Q1{"BF16 一張卡放得下？<br/>（含足夠 KV cache）"}:::control
+  DP["一卡一 replica<br/>用 DP 擴充"]:::node
+  Q2{"量化後放得下？<br/>品質可接受？"}:::control
+  QZ["量化（FP8 / INT4）"]:::storage
+  Q3{"一個節點放得下？"}:::control
+  TP["節點內 TP"]:::node
+  PP["TP + 跨節點 PP"]:::node
+  EP["MoE：比較 EP 與 TP"]:::network
+  Q1 -->|是| DP
+  Q1 -->|否| Q2
+  Q2 -->|是| QZ
+  Q2 -->|否| Q3
+  Q3 -->|是| TP
+  Q3 -->|否| PP
+  TP -.-> EP`} />
+
+幾個常見情境：
+
+- **7B 模型、L4**：BF16 放得下但 KV cache 很少。先試 FP8，比 TP=2 簡單，也不需要第二張卡。
+- **70B 模型、H100 80GB**：BF16 約 140 GB，一張放不下。FP8 約 70 GB 勉強放得下但 KV cache 很少，通常 TP=2（NVLink）。
+- **大型 MoE**：總參數決定要幾張卡，TP 或 EP 依 batch 大小與互連決定。小 batch 時 TP 的延遲通常較好；大 batch 時 EP 減少重複計算、通訊模式也更適合。
+
+## 互連與通訊
+
+多 GPU 的效益取決於 GPU 之間的連線：
+
+```bash
+nvidia-smi topo -m
+#        GPU0  GPU1  ...
+# GPU0    X    PHB        PHB/PXB/SYS = 經過 PCIe（或跨 CPU socket）
+# GPU1   PHB    X         NV# = NVLink（# 是連線數）
+```
+
+- **NVLink**：同一節點內 GPU 直連，頻寬遠高於 PCIe。H100、A100 的 SXM 版本有，L4 沒有。
+- **NCCL**：NVIDIA 的 collective 通訊函式庫，TP 的 all-reduce、EP 的 all-to-all 都靠它（或建立在它之上）。排查時加 `NCCL_DEBUG=INFO` 看它選了哪種傳輸方式。
+- **EFA**：AWS 的 RDMA 類網路，跨節點的 TP/PP、EP 或 P/D 分離（[Chapter H](../h-routing-disaggregation/)）需要它才有合理效能；只有特定的 instance type 支援。
+
+## Profiling：最後才用的工具
+
+先用指標縮小範圍，再決定要不要 profile：
+
+1. **Dashboard**（[Chapter F](../f-observability/)）：GPU 使用率、SM active、DRAM active 判斷是運算、頻寬還是 GPU 閒置。
+2. **vLLM 指標**：佇列、KV cache、preemption 判斷是不是排程或容量問題。
+3. **Nsight Systems**（`nsys`）：整個 process 的時間軸，看 GPU 空檔、CPU 在等什麼、NCCL 通訊佔多少時間。
+4. **Nsight Compute**（`ncu`）：單一 kernel 的細節，通常是引擎開發者才需要。
+
+vLLM 也內建 PyTorch profiler 的開關（設定方式依版本而異）。在 Kubernetes 裡 profile 要額外的工具與權限，只在 lab 環境做，而且只在指標已經指向特定問題時才做。
+
+## 面試問答
+
+<QA q="Compare tensor, pipeline, data and expert parallelism for inference." weak="都是把模型分到多張 GPU，越多越快。">
+Tensor parallelism splits every layer's matrices across GPUs and needs an all-reduce per layer, so it pays off only with fast links like NVLink, usually inside one node; it lowers per-request latency and fits models that do not fit one GPU. Pipeline parallelism splits the layers into stages and passes activations between them, which suits crossing nodes but does not shorten a single request. Data parallelism is just more replicas for throughput. Expert parallelism places whole MoE experts on different GPUs and needs all-to-all to dispatch tokens and combine results. My rule: fit one GPU first, quantize if needed, then TP inside a node, PP across nodes, and evaluate EP for MoE models.
+</QA>
+
+<QA q="What does FP8 quantization change for a serving deployment?" weak="模型變小，所以比較快。">
+FP8 halves the bytes per weight compared with BF16. Decode is memory-bandwidth bound, so each step reads half as much and small-batch latency improves, and the freed memory becomes KV cache, so more sequences fit. On GPUs with FP8 Tensor Cores, compute capability 8.9 and above, prefill also runs in FP8; older GPUs fall back to weight-only FP8, which saves memory but not compute. Quality usually changes little, but I still compare it on our own evaluation set before rollout.
+</QA>
+
+<QA q="Why does an MoE model need more GPU memory than its active parameter count suggests?" weak="因為 MoE 比較大。">
+Every token uses only a few experts, but different tokens pick different experts, so all of them have to be resident in GPU memory. Memory is sized by total parameters, compute per token by active parameters. At large batch sizes nearly every expert is touched in each step, so bandwidth needs approach those of a dense model of the total size. That is why a 30B-total, 3B-active model still needs several 24 GB GPUs.
+</QA>
+
+## 小測驗
+
+<Quiz id="ch-i" items={[
+  { q: '哪一種平行化在推論時幾乎不需要 GPU 之間的通訊？', options: ['TP', 'PP', 'DP', 'EP'], answer: 2, explain: 'DP 就是多個獨立的 replica。' },
+  { q: 'L4（Ada，compute capability 8.9）上用 FP8 量化，prefill 會不會用 FP8 計算？', options: ['會，Ada 有 FP8 Tensor Core', '不會，只有 Hopper 支援', '只有 KV cache 會變 FP8', '要先轉成 INT4'], answer: 0, explain: 'compute capability ≥ 8.9 支援 FP8 W8A8；更舊的 GPU 才退回 weight-only。' },
+  { q: 'vLLM 中 --tensor-parallel-size 2 --data-parallel-size 2 --enable-expert-parallel 的 EP 大小是？', options: ['1', '2', '4', '8'], answer: 2, explain: 'EP 大小 = TP × DP。' },
+]} />

@@ -7,10 +7,10 @@ Hands-on code: [k8s-inference-lab](https://github.com/w22116972/k8s-inference-la
 
 ## Contents
 
-- Seven chapters (A–G) with P0/P1/P2 learning objectives, diagrams, interview Q&A and quizzes.
-- A 4-week sprint plan and definition of done.
-- 12 labs (linked to the lab repo), a benchmark protocol, and VRAM / cost calculators.
-- 12 troubleshooting scenarios written as symptom → hypotheses → evidence → cause → fix → verify.
+- Ten chapters (A–J) with P0/P1/P2 learning objectives, diagrams, interview Q&A and quizzes: the platform (A–G), then inference routing and prefill/decode disaggregation (H), parallelism, MoE and quantization (I), and DRA / Kueue scheduling (J).
+- A 6-week plan and definition of done.
+- 18 labs (linked to the lab repo), a benchmark protocol, and VRAM / cost calculators.
+- 14 troubleshooting scenarios written as symptom → hypotheses → evidence → cause → fix → verify.
 
 ## Develop
 

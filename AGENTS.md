@@ -3,7 +3,7 @@
 Instructions for AI coding agents (Claude Code, Codex, Cursor, …) working in this repository.
 
 ## Objective
-A static learning website, read mostly on phones, for engineers who already know AWS, EKS, Terraform, GitOps and Prometheus and are preparing for **ML Infrastructure / Platform Engineer** interviews: GPU nodes on Kubernetes, vLLM serving, inference performance, autoscaling and cost, observability, IaC. Explanations in Traditional Chinese (Taiwan); commands, metric names and interview answers in English.
+A static learning website, read mostly on phones, for engineers who already know AWS, EKS, Terraform, GitOps and Prometheus and are preparing for **Inference Infrastructure / AI Platform Engineer** interviews: GPU nodes on Kubernetes, vLLM serving, inference performance, autoscaling and cost, observability, IaC, inference-aware routing and prefill/decode disaggregation, parallelism / MoE / quantization, and DRA / Kueue scheduling. Scope is the platform side of serving on Kubernetes: no fine-tuning, LoRA or MLflow content, no CUDA kernel programming. Explanations in Traditional Chinese (Taiwan); commands, metric names and interview answers in English.
 
 The hands-on code lives in the sibling repo **k8s-inference-lab** (https://github.com/w22116972/k8s-inference-lab). This site explains concepts and links to lab folders; it never contains lab code that could drift from the lab repo. When a page names a lab path (e.g. `charts/vllm-model`, `benchmarks/run-bench.sh`), that path must exist in k8s-inference-lab.
 
@@ -19,8 +19,8 @@ The private source notes `ai-infrastructure-learning-objectives.md` (git-ignored
 
 ## Architecture
 - Astro 7 + MDX + TypeScript, `output: 'static'`, `trailingSlash: 'always'`, sub-path via `BASE_PATH`. No runtime CDN, API or backend; Mermaid is bundled and lazy-loaded.
-- `src/content/chapters/*.mdx` — the seven chapters A–G (content collection, `src/content.config.ts`). File name = chapter slug.
-- `src/data/` — `chapters.ts` (chapter metadata + learning objectives with P0/P1/P2 and stable ids), `labs.ts` (12 labs → lab repo folders), `scenarios.ts` (12 troubleshooting scenarios), `glossary.ts`, `references.ts`, `nav.ts`.
+- `src/content/chapters/*.mdx` — the ten chapters A–J (content collection, `src/content.config.ts`). File name = chapter slug.
+- `src/data/` — `chapters.ts` (chapter metadata + learning objectives with P0/P1/P2 and stable ids), `labs.ts` (18 labs → lab repo folders), `scenarios.ts` (14 troubleshooting scenarios), `glossary.ts`, `references.ts`, `nav.ts`.
 - `src/lib/calc.ts` — VRAM / KV cache / cost math for the calculators page; `md.ts` — inline Markdown for data strings; `url.ts` — `u()` builds base-path-safe internal URLs; `viz-theme.mjs` — copied from site-design-guide.
 - `src/components/` — `Figure` (every visualization), `Mermaid` (Figure + client-side Mermaid with the shared theme), `BatchingSteps` (step-through animation), `Objectives`, `Quiz`, `QA` (interview Q + English answer + weak answer), `Callout`, `Cmd`, `Terminal`, `LabCard`.
 - `src/scripts/site.ts` — theme, drawer, search, copy, page progress, objectives checklist, Mermaid render/re-render on theme change. localStorage prefix `kig:`.

@@ -24,10 +24,10 @@ const p0 = ALL_OBJECTIVES.filter((o) => o.p === 'P0').length;
     <div class="card">
       <h2 style="margin-top:0;font-size:1.1rem">怎麼用這個網站</h2>
       <ol class="small" style="padding-left:1.2em;margin:0">
-        <li>依 <a href={u('roadmap/')}>4 週衝刺計畫</a> 讀章節，先完成每章的 P0 目標。</li>
+        <li>依 <a href={u('roadmap/')}>6 週學習計畫</a> 讀章節，先完成每章的 P0 目標。</li>
         <li>每章最後有面試問答（英文回答）與小測驗。</li>
-        <li>動手做 <a href={u('labs/')}>12 個 Lab</a>，程式碼在 <a href={LAB_REPO} rel="noopener">k8s-inference-lab</a>。</li>
-        <li>用 <a href={u('troubleshooting/')}>12 個排查情境</a> 練習「症狀 → 證據 → 原因」。</li>
+        <li>動手做 <a href={u('labs/')}>18 個 Lab</a>，程式碼在 <a href={LAB_REPO} rel="noopener">k8s-inference-lab</a>。</li>
+        <li>用 <a href={u('troubleshooting/')}>14 個排查情境</a> 練習「症狀 → 證據 → 原因」。</li>
       </ol>
     </div>
   </div>
@@ -37,7 +37,7 @@ const p0 = ALL_OBJECTIVES.filter((o) => o.p === 'P0').length;
   </Callout>
 
   <h2>整體架構</h2>
-  <Mermaid id="H1" title="Lab 要建立的推論平台" takeaway="請求經 gateway 送到各自的 vLLM 模型；指標驅動 KEDA 擴 Pod，Pending 的 GPU Pod 再驅動 Karpenter 擴節點；所有設定都由 IaC 與 GitOps 管理。"
+  <Mermaid id="O1" title="Lab 要建立的推論平台" takeaway="請求經 gateway 送到各自的 vLLM 模型；指標驅動 KEDA 擴 Pod，Pending 的 GPU Pod 再驅動 Karpenter 擴節點；所有設定都由 IaC 與 GitOps 管理。"
   summary="Load generator 送請求到 gateway，gateway 依模型分流到 vLLM 模型 A 與模型 B，兩者跑在 GPU 節點上；GPU Operator 的 device plugin 讓節點回報 GPU；DCGM exporter 與 vLLM 的指標進到 Prometheus，Grafana 顯示並告警；KEDA 依 Prometheus 查詢擴縮模型 Pod，Pending 的 GPU Pod 觸發 Karpenter 建立 GPU 節點；Terraform、Terragrunt、Helm 與 Argo CD 管理全部設定。"
   code={`flowchart LR
   LG[Load generator]:::external --> GW[Gateway]:::network
@@ -50,7 +50,7 @@ const p0 = ALL_OBJECTIVES.filter((o) => o.p === 'P0').length;
   KP --> GN[GPU nodes]:::node
   PR --> GF[Grafana / alerts]:::external`} />
 
-  <h2>七個章節</h2>
+  <h2>十個章節</h2>
   <div class="grid">
     {CHAPTERS.map((c) => (
       <a class="card" href={u(`chapters/${c.slug}/`)}>

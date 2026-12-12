@@ -12,7 +12,7 @@ const PORT = 4339;
 const BASE = (process.env.BASE_PATH || '/').replace(/\/?$/, '/');
 const ORIGIN = `http://127.0.0.1:${PORT}`;
 const SHOTS = process.env.SHOTS_DIR;
-const SHOT_PAGES = ['', 'chapters/a-gpu-fundamentals/', 'chapters/d-performance/', 'calculators/', 'troubleshooting/no-allocatable-gpu/'];
+const SHOT_PAGES = ['', 'chapters/a-gpu-fundamentals/', 'chapters/d-performance/', 'chapters/h-routing-disaggregation/', 'chapters/i-parallelism-quantization/', 'chapters/j-gpu-scheduling/', 'calculators/', 'troubleshooting/no-allocatable-gpu/'];
 
 const pages = [];
 (function walk(d, rel = '') {

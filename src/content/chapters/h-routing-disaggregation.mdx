@@ -1,0 +1,215 @@
+---
+title: 推論路由與分離式服務
+description: 為什麼一般的負載平衡不適合 LLM、Gateway API Inference Extension 和 llm-d router 怎麼依 KV cache 與負載選擇 Pod，以及 prefill/decode 分離在什麼情況下值得做。
+---
+import Callout from '../../components/Callout.astro';
+import Mermaid from '../../components/Mermaid.astro';
+import QA from '../../components/QA.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## 為什麼 round-robin 不適合 LLM
+
+一般的 Kubernetes Service（kube-proxy）在連線層級分散流量，不看請求內容。對 web API 這樣做沒問題，因為每個請求的成本差不多。LLM 請求不一樣：
+
+- **成本差很多**：一個 100 token 的問題和一個 8,000 token 的文件摘要，prefill 運算量差了幾十倍；輸出長度也從幾個 token 到上千個都有。
+- **Pod 有狀態**：每個 vLLM Pod 的 KV cache 裡存著最近處理過的前綴（system prompt、多輪對話歷史）。同一個前綴送回同一個 Pod 可以跳過大部分 prefill（[Chapter D](../d-performance/) 的 prefix caching）；送到別的 Pod 就要重算。
+- **忙碌程度不同**：有的 Pod KV cache 快滿、佇列裡有請求在等，有的很空。連線數相同不代表負載相同。
+- **長連線**：HTTP/2 和 streaming 讓一條連線長時間黏在一個 Pod，連線層級的平衡更不準。
+
+所以 LLM 的路由要看「這個請求」和「每個 Pod 現在的狀態」，這就是 inference-aware routing。
+
+## Gateway API Inference Extension
+
+Kubernetes SIG Network 的 Gateway API Inference Extension 把這件事標準化。它定義一個新的後端類型 **InferencePool**，取代 HTTPRoute 裡原本指向的 Service：
+
+<Mermaid id="H1" title="InferencePool 與 endpoint picker" takeaway="Gateway（或 standalone 模式的 Envoy proxy）收到請求後，先問 endpoint picker 要送哪個 Pod；endpoint picker 依各 Pod 的指標與前綴紀錄做決定。"
+summary="Client 呼叫 gateway 或 proxy。Gateway 透過 ext-proc 協定把請求資訊交給 endpoint picker（EPP），EPP 回傳要使用的 Pod 位址，gateway 再把請求轉給該 vLLM Pod。EPP 持續讀取 InferencePool 所選 Pod 的指標，例如 KV cache 使用率與佇列長度。InferencePool 用 label selector 選出 Pod。"
+code={`flowchart TB
+  C[Client]:::external
+  GW["Gateway / Envoy proxy"]:::network
+  EPP["Endpoint picker（EPP）<br/>prefix 紀錄、負載分數"]:::control
+  P1["vLLM Pod A"]:::node
+  P2["vLLM Pod B"]:::node
+  POOL["InferencePool<br/>label selector"]:::state
+  C --> GW
+  GW -->|ext-proc：送哪個 Pod？| EPP
+  GW -->|轉送請求| P1
+  POOL -.->|選出 Pod| P1
+  POOL -.-> P2
+  EPP -.->|讀取指標| P1
+  EPP -.-> P2`} />
+
+```yaml
+# InferencePool v1（Gateway API Inference Extension v1.6.2）
+apiVersion: inference.networking.k8s.io/v1
+kind: InferencePool
+metadata:
+  name: qwen2-5-1-5b
+spec:
+  selector:
+    matchLabels:
+      k8s-inference-lab/router: qwen2-5-1-5b   # 必須和 vLLM Pod 的 label 完全相符
+  targetPorts:
+    - number: 8000
+  endpointPickerRef:
+    name: qwen2-5-1-5b-epp
+    port:
+      number: 9002
+    failureMode: FailOpen    # EPP 沒回應時，gateway 自己挑一個 Pod；FailClose 則拒絕請求
+---
+# HTTPRoute 的 backendRef 指向 InferencePool，而不是 Service
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: llm-route
+spec:
+  parentRefs:
+    - name: inference-gateway
+  rules:
+    - backendRefs:
+        - group: inference.networking.k8s.io
+          kind: InferencePool
+          name: qwen2-5-1-5b
+```
+
+- **InferencePool**：一組跑同一個模型的 Pod（label selector）、它們的 port，以及負責選擇的 endpoint picker。v1 已經是穩定版。
+- **Endpoint picker（EPP）**：一個獨立的服務。Gateway 透過 Envoy 的 ext-proc 協定詢問它，它回傳 header `x-gateway-destination-endpoint` 指定的 Pod。
+- **failureMode**：EPP 掛掉時要不要讓流量繼續（FailOpen，路由品質下降但服務不中斷）或直接失敗（FailClose）。未設定時預設 FailClose，線上服務通常明確設 FailOpen。
+
+<Callout kind="warn" label="版本變化（v1.6）">
+從 v1.6 起，這個專案只保留核心規格：InferencePool API、EPP 協定與一致性測試。功能完整的 EPP 移到 llm-d 專案；舊的 `InferenceObjective`、`InferenceModelRewrite`（`inference.networking.x-k8s.io/v1alpha2`）也從這裡移除。網路上 2025 年的教學常用這些舊 API，照做前先對照目前的版本。
+</Callout>
+
+**Gateway 選擇**：Istio、agentgateway、Envoy Gateway、GKE Gateway 都支援 InferencePool。也可以不裝 Gateway：llm-d 的 **standalone 模式**把一個 Envoy proxy 和 EPP 放在同一個 Deployment，直接提供一個 Service 給 client 呼叫，Lab 13 就用這個方式。
+
+## llm-d router 怎麼選 Pod
+
+llm-d router 的 EPP 是外掛式的。每個請求依序經過 **filter**（排除不適合的 Pod）和 **scorer**（替剩下的 Pod 打分數），分數最高的 Pod 得到請求。llm-d 的 optimized baseline 用這組外掛：
+
+| 外掛 | 種類 | 做什麼 |
+|---|---|---|
+| `approx-prefix-cache-producer` | 資料來源 | 記住最近哪個 Pod 處理過哪些前綴（依路由紀錄推估，不是讀 vLLM 內部狀態） |
+| `inflight-load-producer` | 資料來源 | 計算每個 Pod 目前在處理的 token 數 |
+| `prefix-cache-affinity-filter` | filter | 只保留有這個前綴快取的 Pod；如果那些 Pod 已經忙到超過門檻（`peakPrefillThroughput`），就放寬，避免熱點 |
+| `token-load-scorer` | scorer | 在剩下的 Pod 中偏好負載最低的 |
+
+```yaml
+# routing/router-values.yaml（節錄，llm-d router v1.1.0）
+plugins:
+- type: approx-prefix-cache-producer
+- type: inflight-load-producer
+- type: prefix-cache-affinity-filter
+- type: token-load-scorer
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: prefix-cache-affinity-filter
+  - pluginRef: token-load-scorer
+```
+
+<Callout kind="info" label="門檻要自己量">
+`peakPrefillThroughput` 的預設值是 llm-d 在 Qwen3-32B、H100、TP=2 上量出來的。換成 L4 和小模型，真正的飽和點不同，filter 放寬的時機就會不準。llm-d 提供 calibration 腳本；沒量之前，把結果當成「預設門檻下」的表現。
+</Callout>
+
+**怎麼驗證路由有效**：同一個 workload、同樣的 replica 數，分別經過一般 Service 和 router，比較：
+
+- `vllm:prefix_cache_hits_total / vllm:prefix_cache_queries_total`（prefix cache 命中率）
+- p50/p95 TTFT（命中快取時 prefill 變短，TTFT 下降最明顯）
+- 吞吐量與錯誤數（路由不應該製造熱點或錯誤）
+
+Benchmark 要用有共用前綴的資料集（`vllm bench serve --dataset-name prefix_repetition`），random 資料集沒有共用前綴，測不出差別。
+
+## Prefill/decode 分離
+
+[Chapter A](../a-gpu-fundamentals/) 提過，prefill 一次處理整段 prompt，受運算限制；decode 每步產生一個 token，受記憶體頻寬限制。兩者擠在同一張 GPU 上會互相干擾：一個長 prompt 的 prefill 插進來，同一批其他請求的 decode 就要等，ITL 突然變長。Chunked prefill 能緩和，但不能消除。
+
+**Prefill/decode 分離（P/D disaggregation）**把兩個階段放到不同的 Pod：
+
+<Mermaid id="H2" title="分離式服務的一個請求" takeaway="Prefill Pod 算完 prompt 產生 KV cache，decode Pod 透過 NIXL 把 KV cache 拉過來，接著逐 token 產生輸出；兩種 Pod 可以各自擴縮。"
+summary="Client 送請求到 router。Router 的 EPP 選出一個 prefill Pod 和一個 decode Pod，把請求送到 decode Pod 的 routing sidecar。Sidecar 先請 prefill Pod 處理 prompt，prefill Pod 產生 KV cache。接著 decode Pod 的 vLLM 透過 NIXL 從 prefill Pod 拉取 KV cache，然後逐 token 產生輸出並串流回 client。"
+code={`sequenceDiagram
+  participant C as Client
+  participant R as Router（EPP）
+  participant S as Decode Pod sidecar
+  participant P as Prefill Pod
+  participant D as Decode Pod vLLM
+  C->>R: 請求
+  R->>S: 指定 prefill 與 decode Pod
+  S->>P: 執行 prefill
+  P-->>S: 完成（KV 留在 prefill GPU）
+  S->>D: 交給 decode
+  D->>P: NIXL 拉取 KV cache
+  D-->>C: 串流輸出 token`} />
+
+在 vLLM 裡，兩種角色都用 `NixlConnector`，差別在 `kv_role`：
+
+```bash
+# prefill Pod（產生 KV）
+vllm serve Qwen/Qwen2.5-7B-Instruct --kv-transfer-config \
+  '{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_buffer_device":"cuda","kv_connector_extra_config":{"backends":["UCX"]}}'
+# decode Pod（接收 KV），在 routing sidecar 後面的 8200 port
+vllm serve Qwen/Qwen2.5-7B-Instruct --port 8200 --kv-transfer-config \
+  '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_buffer_device":"cuda","kv_connector_extra_config":{"backends":["UCX"]}}'
+```
+
+**代價是網路傳輸**。要搬的資料量是「每 token 的 KV 大小 × prompt 長度」：
+
+```text
+Qwen2.5-7B（BF16）每 token KV = 57,344 bytes（Chapter A 的公式）
+3,072 token 的 prompt：57,344 × 3,072 ≈ 176 MB／請求
+假設可用頻寬 10 Gbps（1.25 GB/s）：176 MB ÷ 1.25 GB/s ≈ 0.14 秒，加在 TTFT 上
+```
+
+這是計算，不是量測；實際頻寬和延遲要在自己的環境測。正式環境用 RDMA（EFA、InfiniBand、RoCE）讓這段時間小到可以忽略；NIXL 也能走 TCP，但只適合功能測試。
+
+| 適合分離 | 不適合分離 |
+|---|---|
+| 大模型（數十 B 以上，或大型 MoE） | 小模型，一張卡就能放好幾個 replica |
+| 長 prompt、prompt 比輸出長很多 | 短 prompt、短輸出 |
+| ITL SLO 很嚴格，不能被 prefill 打斷 | 只在意吞吐量，不在意 ITL 波動 |
+| 有 RDMA 網路，prefill 與 decode 在同一個網路域 | 只有一般 TCP、跨 AZ |
+| 流量大，兩個 pool 各自擴縮有意義 | 流量小，多一個角色只是多一份閒置 |
+
+llm-d 也有 **prefix-based decider**：如果 decode Pod 已經快取了大部分 prompt，就不走遠端 prefill，直接在 decode Pod 算剩下的部分，省掉傳輸。
+
+**DisaggregatedSet**（LeaderWorkerSet 專案提供，`disaggregatedset.x-k8s.io/v1`）把 prefill 與 decode 當成一個整體管理：一起滾動升級、同一個版本，`slices` 決定要複製幾份完整的 prefill+decode 組合，也可以限制每組放在同一個拓撲域（同一個 rack 或 zone），讓 KV 傳輸不跨出高速網路。
+
+<Callout kind="warn" label="Lab 14 的定位">
+Lab 14 在一台 g6.12xlarge（4 張 L4、PCIe、沒有 RDMA）上跑 1 prefill + 1 decode，KV 走 TCP。結果很可能比兩個一般 replica 慢。目的是看懂機制、故障點和量測方法，不是重現公開的加速數字。
+</Callout>
+
+## 和 NVIDIA Dynamo 對照
+
+NVIDIA Dynamo 解決同一組問題：KV-aware 路由、prefill/decode 分離、KV cache 傳輸（同樣用 NIXL）。差別主要在包裝方式：
+
+| | 一般 Service + vLLM | llm-d | NVIDIA Dynamo |
+|---|---|---|---|
+| 路由 | 連線層級 | EPP 外掛（prefix、負載、延遲預測） | 自帶 router，KV-aware |
+| 分離式服務 | 無 | DisaggregatedSet + sidecar | 自帶 frontend、worker 角色與 planner |
+| 推論引擎 | vLLM | vLLM、SGLang 等 | vLLM、SGLang、TensorRT-LLM |
+| 部署環境 | Kubernetes | Kubernetes 原生（Gateway API、InferencePool） | Kubernetes（operator）、Slurm 或單機 |
+| 適合 | 小規模、單一模型 | 想沿用 Kubernetes 標準 API 的平台團隊 | NVIDIA 硬體為主、需要整套最佳化的團隊 |
+
+面試時重點不是背產品，而是說清楚它們共同解決的三個問題：請求要送去哪、prefill 和 decode 要不要拆開、KV cache 怎麼搬。
+
+## 面試問答
+
+<QA q="Why is round-robin load balancing a poor fit for LLM serving?" weak="因為 LLM 比較慢，所以要更聰明的負載平衡。">
+Requests differ wildly in cost: prompt length and output length vary by orders of magnitude, so equal request counts are not equal load. Each replica also holds state: its KV cache contains recent prefixes, and sending a request back to the replica that already cached its system prompt or chat history skips most of the prefill. Round-robin ignores both, so it creates hot spots and throws cache hits away. An inference-aware router picks the endpoint from the request's prefix and each replica's live load, KV cache usage and queue.
+</QA>
+
+<QA q="How does the Gateway API Inference Extension work?" weak="它是一個比較新的 Ingress。">
+It adds an InferencePool backend: a label selector for the model server pods, their target port, and a reference to an endpoint picker. An HTTPRoute points at the pool instead of a Service. For each request the gateway calls the endpoint picker over Envoy's ext-proc protocol, and the picker returns the pod to use, based on prefix-cache affinity and load. The failure mode decides whether traffic falls back to the gateway's own choice when the picker is down. Since v1.6 the project holds the core API and protocol, and the full-featured picker lives in llm-d.
+</QA>
+
+<QA q="When would you use prefill/decode disaggregation, and when not?" weak="分開一定比較快。">
+Disaggregation helps when long prefills keep interrupting decode and the inter-token latency SLO is strict: large models, long prompts, high traffic, and an RDMA fabric so moving the KV cache is cheap. It also lets the prefill and decode pools scale and be tuned separately. It does not help for small models, short prompts or low traffic, and over plain TCP the KV transfer can cost more than it saves. I would measure TTFT and ITL against the same number of aggregated replicas before adopting it.
+</QA>
+
+## 小測驗
+
+<Quiz id="ch-h" items={[
+  { q: 'InferencePool 用什麼選出它管理的 Pod？', options: ['Service 名稱', 'label selector', 'Pod IP 清單', 'Deployment 名稱'], answer: 1, explain: 'spec.selector.matchLabels 必須和 model server Pod 的 label 完全相符。' },
+  { q: '想證明 prefix-aware 路由有效，最直接的指標是？', options: ['GPU 溫度', 'Prefix cache 命中率與 TTFT', '節點數', 'Image 大小'], answer: 1, explain: '命中快取時 prefill 變短，TTFT 下降；命中率要依 Pod 一起看。' },
+  { q: 'P/D 分離時，decode Pod 怎麼拿到 prompt 的 KV cache？', options: ['重新計算整段 prompt', '透過 NIXL 從 prefill Pod 傳過來', '從 S3 下載', '從 Prometheus 讀取'], answer: 1, explain: 'vLLM 用 NixlConnector：prefill 是 kv_producer，decode 是 kv_consumer。' },
+]} />

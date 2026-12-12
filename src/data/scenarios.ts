@@ -1,4 +1,4 @@
-// Twelve troubleshooting scenarios. Each follows the same reasoning chain:
+// Fourteen troubleshooting scenarios. Each follows the same reasoning chain:
 // symptom → hypotheses → evidence (command + what to look for) → cause → mitigation → verification.
 // Commands are real; any output shown on the page is illustrative, not captured from a cluster.
 
@@ -309,6 +309,56 @@ export const SCENARIOS: Scenario[] = [
     verify: '用 AWS FIS 或手動 cordon/drain 模擬：請求錯誤率與恢復時間在可接受範圍內。',
     signal: '指標：中斷事件數、替代節點 Ready 時間、中斷期間的 5xx 比例。',
     interview: 'Spot 適合可以中斷的額外容量；GPU 冷啟動比中斷通知長，所以要用 On-demand 底線加多種 instance type。',
+  },
+  {
+    slug: 'prefix-cache-hit-drop', n: 13, title: '擴容之後 prefix cache 命中率下降、TTFT 變高', layer: 'performance', chapter: 'h-routing-disaggregation',
+    symptom: '從 1 個 replica 擴到 2 個以後，GPU 多了一倍，但 p95 TTFT 沒有變好甚至變差；Inference dashboard 的 prefix cache hit rate 明顯下降。',
+    hypotheses: [
+      '一般 Service 不看請求內容，同一個前綴（system prompt、多輪對話歷史）被分散到兩個 replica，每個 replica 都要各算一次。',
+      '前綴的總量超過單一 replica 的 KV cache，快取一直被擠掉，路由再好也沒用。',
+      '新 replica 剛啟動、快取是空的，命中率只是暫時下降。',
+      'Workload 本身變了（前綴變短或不再共用），不是路由問題。',
+    ],
+    checks: [
+      { cmd: 'kubectl -n models exec <pod> -- curl -s localhost:8000/metrics | grep -E "^vllm:prefix_cache_(hits|queries)_total"', look: '每個 Pod 的 hits / queries。兩個 Pod 都低、而且相近，代表前綴被打散。' },
+      { cmd: 'kubectl -n models get svc <service> -o jsonpath="{.spec.sessionAffinity}"', look: '`None` 表示完全沒有親和性，請求隨機分配。' },
+      { cmd: 'kubectl -n models logs <vllm-pod> | grep -i "KV cache"', look: '單一 replica 能放多少 token，對照前綴總量（前綴數 × 前綴長度）。' },
+      { cmd: 'kubectl -n models logs deploy/<router>-epp -c epp --tail=50', look: '（已用 llm-d router 時）同一個前綴是否固定送到同一個 endpoint。' },
+    ],
+    cause: '請求路由不考慮 prefix cache：一般 Kubernetes Service（kube-proxy）只做連線層級的負載分散，同一個前綴會落在不同 replica，每個 replica 都重算 prefill，快取也互相擠掉。',
+    fix: [
+      '改用 InferencePool + endpoint picker（llm-d router）：prefix-cache affinity 把同一前綴留在已有快取的 replica，再用負載分數避免熱點。',
+      '不要用 Service 的 `sessionAffinity: ClientIP` 代替：所有流量經過同一個 gateway 或批次 client 時，會全部黏在一個 replica。',
+      '如果前綴總量超過單一 replica 的 KV cache，這是容量問題：增加 KV cache（量化、較小的 max_model_len）或依前綴分組部署。',
+    ],
+    verify: '同一個 workload、同樣的 replica 數，比較 Service 與 router 的 prefix cache 命中率和 p50/p95 TTFT；新 Pod 啟動後命中率要能回升。',
+    signal: '`vllm:prefix_cache_hits_total / vllm:prefix_cache_queries_total` 依模型與 Pod 分開看；擴容後下降就要檢查路由。',
+    interview: 'Scaling out behind a plain Service can lower the prefix cache hit rate, because requests sharing a prefix land on different replicas and each recomputes it. I route with an InferencePool and an endpoint picker that keeps a prefix on its cache-warm replica and falls back to load when that replica is busy.',
+  },
+  {
+    slug: 'pd-kv-transfer-stall', n: 14, title: 'P/D 分離後請求卡住或失敗', layer: 'serving', chapter: 'h-routing-disaggregation',
+    symptom: '改成 prefill/decode 分離後，請求逾時或回錯誤；prefill Pod 的 log 顯示 prompt 已處理，decode Pod 卻一直沒有開始產生 token。',
+    hypotheses: [
+      'NIXL 的 side channel（預設 TCP 5600）在兩個 Pod 之間不通，例如被 NetworkPolicy 或 security group 擋住。',
+      '`VLLM_NIXL_SIDE_CHANNEL_HOST` 不是 Pod IP，對方連到錯的位址。',
+      '兩個角色的引擎參數不一致（`--block-size`、模型 revision、dtype），KV block 對不上。',
+      'Decode Pod 的 routing sidecar 連不到 prefill Pod，或 router 的 prefill / decode 過濾條件選不到 Pod（label 錯）。',
+    ],
+    checks: [
+      { cmd: 'kubectl -n models get pods -l llm-d.ai/guide=<guide> -L llm-d.ai/role -o wide', look: '兩種角色都 Ready，label 正確，IP 與節點位置。' },
+      { cmd: 'kubectl -n models logs -l llm-d.ai/role=decode -c routing-proxy --tail=50', look: 'Sidecar 有沒有呼叫 prefill、有沒有錯誤或逾時。' },
+      { cmd: 'kubectl -n models logs -l llm-d.ai/role=decode -c modelserver --tail=50 | grep -i -E "nixl|ucx|kv|timeout"', look: 'KV 傳輸是否開始、選了哪個 UCX transport、有沒有連線錯誤。' },
+      { cmd: 'kubectl -n models get networkpolicy', look: '有沒有規則只放行 8000，擋掉 5600 與 UCX 資料連線。' },
+    ],
+    cause: 'P/D 多了一段網路路徑：decode 要從 prefill 拉 KV cache。這段路徑不通（port 被擋、位址錯）或兩端參數不一致時，請求會停在 prefill 完成、decode 尚未開始的中間狀態。',
+    fix: [
+      '放行 prefill 與 decode Pod 之間的 TCP 5600 與 UCX 資料連線。',
+      '確認兩個角色的 `--block-size`、模型 revision、dtype 一致，`VLLM_NIXL_SIDE_CHANNEL_HOST` 用 `status.podIP`。',
+      '正式環境把同一組 prefill/decode 放在同一個高速網路域（EFA、InfiniBand、RoCE），不要走一般 TCP。',
+    ],
+    verify: '經由 router 送一個請求成功；短 benchmark 錯誤數為 0；decode log 顯示收到 KV。',
+    signal: '請求逾時數、decode 端 TTFT 突然變長；P/D 的 TTFT 要拆成 prefill 時間 + KV 傳輸時間 + decode 第一步來看。',
+    interview: 'With disaggregation a request depends on a network hop: the decode pod pulls the KV cache from the prefill pod over NIXL. When requests hang after prefill, I check that both roles are ready, that the side-channel port is reachable, that the advertised host is the pod IP, and that both engines use the same block size and model revision.',
   },
 ];
 

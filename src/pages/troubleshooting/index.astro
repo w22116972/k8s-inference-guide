@@ -7,7 +7,7 @@ import { u } from '../../lib/url';
 const layers = Object.keys(LAYER_LABEL) as Layer[];
 ---
 <Base title="排查總覽" navKey="ts" crumbs={[{ label: '排查' }]}>
-  <h1>12 個排查情境</h1>
+  <h1>14 個排查情境</h1>
   <p class="lead">每個情境都用同一條推理鏈：症狀 → 假設 → 證據（指令與要看什麼）→ 原因 → 緩解 → 驗證 → 下次怎麼更早發現。面試時照這個順序講，比直接說答案更有說服力。</p>
 
   <Mermaid id="T2" title="從症狀找起點" takeaway="先判斷問題在依賴鏈的哪一段：節點有沒有 GPU、Pod 有沒有排上去、容器能不能用、服務有沒有 ready、延遲卡在哪。"

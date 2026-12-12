@@ -7,11 +7,11 @@ export interface NavGroup { label: string; items: NavItem[] }
 export const NAV: NavGroup[] = [
   { label: '開始', items: [
     { href: '', title: 'Home', key: 'home' },
-    { href: 'roadmap/', title: '4 週衝刺計畫', key: 'roadmap' },
+    { href: 'roadmap/', title: '6 週學習計畫', key: 'roadmap' },
   ] },
   { label: '章節', items: CHAPTERS.map((c) => ({ href: `chapters/${c.slug}/`, title: `${c.letter}. ${c.titleZh}`, key: `ch-${c.letter.toLowerCase()}` })) },
   { label: '實作', items: [
-    { href: 'labs/', title: '12 個 Lab', key: 'labs' },
+    { href: 'labs/', title: '18 個 Lab', key: 'labs' },
     { href: 'benchmark/', title: 'Benchmark 方法', key: 'benchmark' },
     { href: 'calculators/', title: 'VRAM 與成本計算器', key: 'calc' },
   ] },

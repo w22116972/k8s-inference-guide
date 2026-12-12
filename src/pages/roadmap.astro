@@ -3,7 +3,7 @@ import Base from '../layouts/Base.astro';
 import Callout from '../components/Callout.astro';
 import Objectives from '../components/Objectives.astro';
 import { LABS, labUrl } from '../data/labs';
-import { BONUS, type Objective } from '../data/chapters';
+import { type Objective } from '../data/chapters';
 import { u } from '../lib/url';
 
 const weeks = [
@@ -11,8 +11,16 @@ const weeks = [
   { n: 2, focus: 'vLLM + 兩個模型 + 指標', read: ['c-llm-serving', 'f-observability'], evidence: 'Streaming endpoint 與 dashboard' },
   { n: 3, focus: 'Benchmark + 調校 + 成本', read: ['d-performance'], evidence: 'Baseline 與調校後的比較，含延遲與成本' },
   { n: 4, focus: '自動擴縮 + 故障復原', read: ['e-autoscaling-cost', 'g-iac-delivery'], evidence: '擴縮時間線、3 份 RCA、面試用的架構講解' },
+  { n: 5, focus: '推論路由 + 量化', read: ['h-routing-disaggregation', 'i-parallelism-quantization'], evidence: 'Service 與 router 的 prefix cache 命中率比較；BF16 / FP8 / INT4 的記憶體與延遲表' },
+  { n: 6, focus: 'P/D 分離 + MoE + 進階排程', read: ['h-routing-disaggregation', 'i-parallelism-quantization', 'j-gpu-scheduling'], evidence: 'P/D 與一般 replica 的 TTFT/ITL 比較（含解釋）、MoE 三種配置、Kueue 排隊證據' },
 ];
 const matrix = [
+  ['推論服務（vLLM / SGLang）的正式環境經驗', '鎖定版本的 vLLM 部署、benchmark 原始資料、SGLang 對照', 'C'],
+  ['Batching、KV cache、speculative decoding', '調校前後比較；speculative decoding 在不同並發下的量測', 'D'],
+  ['請求路由、負載平衡', 'InferencePool + endpoint picker 與一般 Service 的比較', 'H'],
+  ['Prefill/decode 分離、KV cache 管理', 'P/D 部署、KV 傳輸排查、用頻寬解釋的結果', 'H'],
+  ['平行化（TP/PP/EP）、MoE、量化', 'TP=1 vs TP=2、MoE 三種配置、FP8 / INT4 比較', 'I'],
+  ['GPU 排程與配額', 'DRA ResourceClaim、Kueue 配額與排隊', 'J'],
   ['多模型 LLM serving', '兩個可各自部署的模型 endpoint，含 routing、資源隔離與版本化的 Helm values', 'C'],
   ['自動擴縮 vs GPU 成本與延遲 SLA', '負載測試、以佇列為訊號的擴縮、SLO 與成本比較', 'E'],
   ['正式環境 K8s 與 NVIDIA GPU 節點', '既有的 K8s 經驗 + 授權的 GPU lab；節點佈建與復原的證據', 'B'],
@@ -22,7 +30,6 @@ const matrix = [
   ['Prometheus / Grafana', 'GPU 與推論 dashboard', 'F'],
   ['GPU 使用率、KV cache、TTFT/ITL、每 token 成本', '量測過的指標與可重現的 benchmark', 'D'],
   ['SLA 違反與 OOM 告警', '告警規則與受控故障測試', 'F'],
-  ['多 GPU 推論', 'TP=1 vs TP=2 實驗與拓撲討論', 'C'],
 ];
 const dod: Objective[] = [
   { id: 'dod-1', p: 'P0', text: '可重現的 GPU 節點佈建與 GPU Operator 驗證。' },
@@ -35,13 +42,17 @@ const dod: Objective[] = [
   { id: 'dod-8', p: 'P1', text: 'TP=1 vs TP=2 的實測比較（完整範圍）。' },
   { id: 'dod-9', p: 'P1', text: '六個受控故障案例與 runbook（完整範圍）。' },
   { id: 'dod-10', p: 'P0', text: 'README 說明架構、結果、限制與精確的重現步驟。' },
+  { id: 'dod-11', p: 'P0', text: 'Prefix-aware 路由與一般 Service 的比較（命中率與 TTFT）。' },
+  { id: 'dod-12', p: 'P0', text: '至少一種量化（FP8 或 INT4）與 BF16 的比較，含品質抽查。' },
+  { id: 'dod-13', p: 'P1', text: 'P/D 分離或 MoE 的實測與解釋（完整範圍）。' },
+  { id: 'dod-14', p: 'P1', text: 'DRA 或 Kueue 的實作證據（完整範圍）。' },
 ];
-const chTitle: Record<string, string> = { 'a-gpu-fundamentals': 'A', 'b-k8s-gpu': 'B', 'c-llm-serving': 'C', 'd-performance': 'D', 'e-autoscaling-cost': 'E', 'f-observability': 'F', 'g-iac-delivery': 'G' };
+const chTitle: Record<string, string> = { 'a-gpu-fundamentals': 'A', 'b-k8s-gpu': 'B', 'c-llm-serving': 'C', 'd-performance': 'D', 'e-autoscaling-cost': 'E', 'f-observability': 'F', 'g-iac-delivery': 'G', 'h-routing-disaggregation': 'H', 'i-parallelism-quantization': 'I', 'j-gpu-scheduling': 'J' };
 ---
-<Base title="4 週衝刺計畫" navKey="roadmap" crumbs={[{ label: '4 週衝刺計畫' }]}
-  toc={[{ id: 'priorities', label: '優先順序' }, { id: 'weeks', label: '每週計畫' }, { id: 'matrix', label: 'JD 對照' }, { id: 'dod', label: 'Definition of done' }, { id: 'bonus', label: 'P2 加分項' }]}>
-  <h1>4 週衝刺計畫</h1>
-  <p class="lead">假設每週 6–8 小時、總共約 24–32 小時。這是規劃目標，不保證精通；環境設定失敗與 GPU 供應都可能讓時間拉長。</p>
+<Base title="6 週學習計畫" navKey="roadmap" crumbs={[{ label: '6 週學習計畫' }]}
+  toc={[{ id: 'priorities', label: '優先順序' }, { id: 'weeks', label: '每週計畫' }, { id: 'matrix', label: 'JD 對照' }, { id: 'dod', label: 'Definition of done' }, { id: 'later', label: '時間允許時' }]}>
+  <h1>6 週學習計畫</h1>
+  <p class="lead">假設每週 6–8 小時、總共約 36–48 小時。第 1–4 週建立並量測平台，第 5–6 週加上大公司推論職缺常問的進階主題。這是規劃目標，不保證精通；環境設定失敗與 GPU 供應都可能讓時間拉長。</p>
 
   <h2 id="priorities">優先順序</h2>
   <ul>
@@ -62,12 +73,12 @@ const chTitle: Record<string, string> = { 'a-gpu-fundamentals': 'A', 'b-k8s-gpu'
       </dl>
     </div>
   ))}
-  <Callout kind="info" label="時間還有剩">
-    多 GPU 的 TP 測試（Lab 12）、Terragrunt 精修、補滿六個故障案例與 P2 加分項。多 GPU 與 Terragrunt 如果延後，仍然是和職缺相關的缺口，不要宣稱已完成。
+  <Callout kind="info" label="第 5–6 週的成本">
+    Lab 14、16 需要 4 張 L4 的 g6.12xlarge（On-demand），Lab 13 需要兩個 GPU 節點。先在本機準備好 values 與指令，一次跑完、立刻移除；quota 或預算不允許時，在結果中寫「待實測」並說明原因。
   </Callout>
 
   <h2 id="matrix">職缺需求對照</h2>
-  <p>以 Senior ML Infrastructure / Platform Engineer 類職缺的常見需求為例，每一項要產出的證據：</p>
+  <p>以 Inference Infrastructure / AI Platform Engineer 類職缺（含大型 AI 公司與 GPU 廠商）的常見需求為例，每一項要產出的證據：</p>
   <div class="table-wrap"><table>
     <thead><tr><th>職缺需求</th><th>要產出的證據</th><th>章節</th></tr></thead>
     <tbody>{matrix.map(([req, ev, ch]) => <tr><td>{req}</td><td>{ev}</td><td><a href={u(`chapters/${Object.keys(chTitle).find((k) => chTitle[k] === ch)}/`)}>{ch}</a></td></tr>)}</tbody>
@@ -76,7 +87,10 @@ const chTitle: Record<string, string> = { 'a-gpu-fundamentals': 'A', 'b-k8s-gpu'
   <h2 id="dod">Definition of done</h2>
   <Objectives items={dod} />
 
-  <h2 id="bonus">P2 加分項</h2>
-  <Objectives items={BONUS} />
-  <p class="small muted">除非特定面試需要，延後：CUDA C++ kernel、分散式訓練、完整的 transformer 數學、RAG、LangChain、Kubeflow、DeepSpeed/FSDP 與大型 RDMA lab。</p>
+  <h2 id="later">時間允許時</h2>
+  <ul>
+    {LABS.filter((l) => l.week === 7).map((l) => <li><a href={labUrl(l)} rel="noopener">Lab {l.id} {l.title}</a>：{l.deliverable}</li>)}
+    <li>Terragrunt 精修、補滿六個故障案例與 runbook。</li>
+  </ul>
+  <p class="small muted">本站範圍是 Kubernetes 上推論服務的平台側。刻意不涵蓋：LoRA / 微調流程、MLflow、CUDA C++ kernel、分散式訓練、完整的 transformer 數學、RAG、LangChain、Kubeflow、DeepSpeed/FSDP、大型 RDMA lab。</p>
 </Base>
